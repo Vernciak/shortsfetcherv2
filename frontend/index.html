@@ -16,7 +16,8 @@
       <h1>Shorts Fetcher</h1>
     </div>
     <nav id="nav">
-      <a href="/" data-cat="main">Główna</a>
+      <a href="/" data-cat="dashboard">📊 Dashboard</a>
+      <a href="/shorty" data-cat="main">🎬 Shorty</a>
       <a href="/viral" data-cat="viral">🔥 Viral</a>
       <a href="/hity" data-cat="hity">⚡ Hity</a>
       <a href="/trendy" data-cat="trendy">🌍 Trendy</a>
@@ -38,6 +39,43 @@
       <a href="/manage" data-cat="manage">⚙️ Zarządzaj</a>
     </nav>
   </header>
+
+  <!-- WIDOK DASHBOARD -->
+  <div id="view-dashboard" style="display:none">
+    <div class="dash-wrap">
+      <div class="dash-head">
+        <div>
+          <h2 class="dash-title">Moje kanały</h2>
+          <p class="dash-sub" id="dash-meta">Ładuję pomiary…</p>
+        </div>
+        <button id="dash-measure" class="dash-btn">📡 Zmierz teraz</button>
+      </div>
+
+      <!-- Kafelki KPI -->
+      <div class="kpi-row" id="dash-kpi"></div>
+
+      <!-- Wykres godzinowy -->
+      <div class="dash-card">
+        <div class="dash-card-head">
+          <h3>Przyrost wyświetleń — ostatnie 48 h</h3>
+          <span class="dash-card-hint" id="dash-chart-hint"></span>
+        </div>
+        <div id="dash-chart"></div>
+      </div>
+
+      <!-- Kanały osobno -->
+      <div class="dash-channels" id="dash-channels"></div>
+
+      <!-- Top movers -->
+      <div class="dash-card">
+        <div class="dash-card-head">
+          <h3>Największe przyrosty — 24 h</h3>
+          <span class="dash-card-hint">Które shorty faktycznie ciągną, nie te z największą sumą</span>
+        </div>
+        <div id="dash-movers"></div>
+      </div>
+    </div>
+  </div>
 
   <!-- WIDOK SHORTÓW -->
   <div id="view-feed">
@@ -490,9 +528,11 @@
 
   <script>
     const path = window.location.pathname;
-    const valid = ["viral","hity","trendy","commentary","ai","saved","hashtagi","algrow","odkrywaj","nauka","zwierzeta","fun","k1","k2","k3","k4","k5","k6","manage"];
-    let category = "main";
+    const valid = ["shorty","viral","hity","trendy","commentary","ai","saved","hashtagi","algrow","odkrywaj","nauka","zwierzeta","fun","k1","k2","k3","k4","k5","k6","manage"];
+    // "/" to teraz dashboard; stary feed shortów żyje pod "/shorty"
+    let category = "dashboard";
     valid.forEach(c => { if (path === "/" + c) category = c; });
+    if (category === "shorty") category = "main";
 
     document.querySelectorAll('#nav a').forEach(a => {
       if (a.dataset.cat === category) a.classList.add('active');
@@ -608,7 +648,7 @@
     }
 
     // Pobierz zapisane ID — asynchronicznie, aktualizuje przyciski 🔖 po załadowaniu
-    if (category !== "manage" && category !== "saved") {
+    if (category !== "manage" && category !== "saved" && category !== "dashboard") {
       loadSavedIds().then(() => {
         document.querySelectorAll('.btn-save').forEach(btn => {
           const vid = btn.dataset.vid;
@@ -620,8 +660,169 @@
       });
     }
 
+    // ---------- TRYB: DASHBOARD ----------
+    if (category === "dashboard") {
+      document.getElementById('view-feed').style.display = 'none';
+      document.getElementById('view-dashboard').style.display = 'block';
+
+      const measureBtn = document.getElementById('dash-measure');
+
+      // Liczba z plusem i kolorem; null => "zbieram dane"
+      function delta(n, suffix) {
+        if (n === null || n === undefined) return '<span class="d-wait">zbieram dane…</span>';
+        const cls = n > 0 ? 'd-up' : n < 0 ? 'd-down' : 'd-flat';
+        const sign = n > 0 ? '+' : '';
+        return `<span class="${cls}">${sign}${fmt(n)}${suffix || ''}</span>`;
+      }
+
+      function kpiTile(label, value, sub, accent) {
+        return `<div class="kpi${accent ? ' kpi-accent' : ''}">
+          <div class="kpi-label">${label}</div>
+          <div class="kpi-value">${value}</div>
+          <div class="kpi-sub">${sub}</div>
+        </div>`;
+      }
+
+      // Słupki jako inline SVG — zero zależności zewnętrznych
+      function barChart(points) {
+        if (!points.length) {
+          return '<div class="dash-empty">Za mało pomiarów na wykres. '
+               + 'Potrzebne są co najmniej dwa pomiary w różnych godzinach.</div>';
+        }
+        const W = 1000, H = 220, padL = 4, padB = 26, padT = 8;
+        const max = Math.max(...points.map(p => p.views), 1);
+        const bw = (W - padL * 2) / points.length;
+        const bars = points.map((p, i) => {
+          const h = Math.max((p.views / max) * (H - padB - padT), p.views > 0 ? 2 : 0);
+          const x = padL + i * bw;
+          const y = H - padB - h;
+          const d = new Date(p.hour);
+          const hh = String(d.getHours()).padStart(2, '0');
+          const isNight = d.getHours() < 6;
+          return `<g class="bar-g">
+            <rect x="${x + bw * 0.12}" y="${y}" width="${bw * 0.76}" height="${h}"
+                  rx="2" class="bar${isNight ? ' bar-night' : ''}"></rect>
+            <title>${hh}:00 — ${fmt(p.views)} wyświetleń</title>
+          </g>`;
+        }).join('');
+        // Etykieta co 6 godzin, żeby oś nie była tłokiem
+        const labels = points.map((p, i) => {
+          if (i % 6 !== 0) return '';
+          const d = new Date(p.hour);
+          const hh = String(d.getHours()).padStart(2, '0');
+          return `<text x="${padL + i * bw + bw / 2}" y="${H - 8}"
+                    class="bar-label">${hh}:00</text>`;
+        }).join('');
+        const peak = points.reduce((a, b) => b.views > a.views ? b : a, points[0]);
+        const peakH = String(new Date(peak.hour).getHours()).padStart(2, '0');
+        document.getElementById('dash-chart-hint').textContent =
+          `szczyt ${peakH}:00 (${fmt(peak.views)}) • max słupka ${fmt(max)}`;
+        return `<svg viewBox="0 0 ${W} ${H}" class="bar-svg" preserveAspectRatio="none">
+          ${bars}${labels}
+        </svg>`;
+      }
+
+      function channelCard(c) {
+        const avg = c.video_count ? Math.round(c.total_views / c.video_count) : 0;
+        return `<div class="dash-card ch-card">
+          <a href="${c.url}" target="_blank" rel="noopener" class="ch-name">${c.title}</a>
+          <div class="ch-grid">
+            <div><span class="ch-k">Subskrypcje</span>
+              <b>${fmt(c.subs)}</b> ${delta(c.subs_24h)}</div>
+            <div><span class="ch-k">Wyświetlenia</span>
+              <b>${fmt(c.total_views)}</b> ${delta(c.views_24h)}</div>
+            <div><span class="ch-k">Filmy</span><b>${fmt(c.video_count)}</b></div>
+            <div><span class="ch-k">Średnio / film</span><b>${fmt(avg)}</b></div>
+          </div>
+        </div>`;
+      }
+
+      function moverCard(v) {
+        const share = v.views ? Math.round(v.delta_24h / v.views * 100) : 0;
+        return `<div class="video mover">
+          <a class="title-link" href="${v.url}" target="_blank" rel="noopener">
+            <div class="thumb-wrap">
+              <img src="${v.thumbnail}" alt="" loading="lazy">
+              <span class="badge-viral">+${fmt(v.delta_24h)}</span>
+              ${v.duration ? `<span class="badge-dur">${v.duration}</span>` : ''}
+            </div>
+          </a>
+          <div class="body">
+            <a class="title-link" href="${v.url}" target="_blank" rel="noopener">
+              <h3>${v.title}</h3></a>
+            <div class="stats">
+              <span>👁️ <b>${fmt(v.views)}</b></span>
+              <span title="jaka część wyświetleń przyszła w ostatnich 24 h">🔥 <b>${share}%</b></span>
+            </div>
+          </div>
+        </div>`;
+      }
+
+      function renderDashboard(d) {
+        // Pasek informacyjny
+        const meta = document.getElementById('dash-meta');
+        const ageMin = d.snapshot_age_sec != null ? Math.round(d.snapshot_age_sec / 60) : null;
+        const parts = [];
+        if (d.snapshot_count != null) parts.push(`${d.snapshot_count} pomiarów z 48 h`);
+        if (ageMin != null) parts.push(ageMin < 1 ? 'ostatni: właśnie teraz' : `ostatni: ${ageMin} min temu`);
+        if (d.quota_used) parts.push(`quota: ${d.quota_used}`);
+        meta.textContent = parts.join(' • ');
+
+        if (d.error) {
+          meta.innerHTML += ` <span class="d-down">⚠️ ${d.error}</span>`;
+        }
+        if (!d.channels || !d.channels.length) {
+          document.getElementById('dash-kpi').innerHTML =
+            `<div class="dash-empty">${d.message || d.error || 'Brak danych.'}</div>`;
+          return;
+        }
+
+        const w = d.windows || {};
+        const t = d.totals || {};
+        document.getElementById('dash-kpi').innerHTML = [
+          kpiTile('Wyświetlenia łącznie', fmt(t.views),
+                  `24 h: ${delta(w['24h'] && w['24h'].views)}`, true),
+          kpiTile('Teraz (60 min)',
+                  (w['60m'] && w['60m'].views != null) ? '+' + fmt(w['60m'].views) : '—',
+                  (w['60m'] && w['60m'].views != null) ? 'wyświetleń w ostatniej godzinie'
+                                                       : 'zbieram dane…'),
+          kpiTile('Ostatnie 48 h',
+                  (w['48h'] && w['48h'].views != null) ? '+' + fmt(w['48h'].views) : '—',
+                  `7 dni: ${delta(w['7d'] && w['7d'].views)}`),
+          kpiTile('Subskrypcje', fmt(t.subs),
+                  `24 h: ${delta(w['24h'] && w['24h'].subs)}`),
+        ].join('');
+
+        document.getElementById('dash-chart').innerHTML = barChart(d.hourly || []);
+        document.getElementById('dash-channels').innerHTML =
+          (d.channels || []).map(channelCard).join('');
+
+        const movers = d.movers || [];
+        document.getElementById('dash-movers').innerHTML = movers.length
+          ? `<div class="movers-grid">${movers.map(moverCard).join('')}</div>`
+          : '<div class="dash-empty">Przyrosty per film pojawią się, gdy będą pomiary '
+            + 'z dwóch momentów oddalonych o 24 h.</div>';
+      }
+
+      function loadDashboard(force) {
+        measureBtn.disabled = true;
+        if (force) document.getElementById('dash-meta').textContent = 'Mierzę…';
+        fetch('/api/dashboard' + (force ? '?force=1' : ''), {cache: 'no-store'})
+          .then(r => r.json())
+          .then(renderDashboard)
+          .catch(e => {
+            document.getElementById('dash-kpi').innerHTML =
+              `<div class="dash-empty">❌ Błąd ładowania: ${e}</div>`;
+          })
+          .finally(() => { measureBtn.disabled = false; });
+      }
+
+      measureBtn.addEventListener('click', () => loadDashboard(true));
+      loadDashboard(false);
+    }
+
     // ---------- TRYB: ZAPISANE ----------
-    if (category === "saved") {
+    else if (category === "saved") {
       document.getElementById('view-feed').style.display = 'none';
       document.getElementById('view-saved').style.display = 'block';
 

@@ -1016,3 +1016,212 @@ select {
   border: 1px solid rgba(77, 208, 225, 0.45);
 }
 #ai-from-commentary:hover { background: rgba(77, 208, 225, 0.12); filter: none; }
+
+/* ---------- Dashboard ---------- */
+.dash-wrap {
+  max-width: 1280px;
+  margin: 24px auto 60px;
+  padding: 0 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.dash-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.dash-title {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin: 0;
+}
+
+.dash-sub {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.dash-btn {
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: 9px;
+  padding: 9px 18px;
+  font-size: 13px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  transition: filter .15s ease;
+  flex: 0 0 auto;
+}
+.dash-btn:hover { filter: brightness(1.1); }
+.dash-btn:disabled { opacity: .5; cursor: default; }
+
+/* Kafelki KPI */
+.kpi-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 14px;
+}
+
+.kpi {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  animation: rise .4s ease both;
+}
+
+.kpi-accent {
+  border-color: rgba(255, 90, 54, 0.35);
+  background:
+    linear-gradient(135deg, var(--accent-soft), transparent 70%),
+    var(--panel);
+}
+
+.kpi-label {
+  font-size: 12px;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  font-weight: 600;
+}
+
+.kpi-value {
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin: 6px 0 2px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+
+.kpi-sub { font-size: 12px; color: var(--text-dim); }
+
+.d-up   { color: #22c55e; font-weight: 600; }
+.d-down { color: #ff6b6b; font-weight: 600; }
+.d-flat { color: var(--text-dim); }
+.d-wait { color: var(--text-dim); opacity: .75; font-style: italic; }
+
+/* Karty sekcji */
+.dash-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px;
+}
+
+.dash-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+
+.dash-card-head h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.dash-card-hint { font-size: 12px; color: var(--text-dim); }
+
+.dash-empty {
+  color: var(--text-dim);
+  font-size: 14px;
+  text-align: center;
+  padding: 28px 12px;
+  line-height: 1.5;
+}
+
+/* Wykres słupkowy */
+.bar-svg { width: 100%; height: 220px; display: block; }
+
+.bar {
+  fill: var(--accent);
+  transition: fill .15s ease;
+}
+.bar-night { fill: #4a5a73; }
+.bar-g:hover .bar { fill: var(--accent-2); }
+
+.bar-label {
+  fill: var(--text-dim);
+  font-size: 13px;
+  text-anchor: middle;
+  font-family: inherit;
+}
+
+/* Kanały obok siebie */
+.dash-channels {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 14px;
+}
+
+.ch-card { padding: 16px 18px; }
+
+.ch-name {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+  text-decoration: none;
+  display: block;
+  margin-bottom: 12px;
+}
+.ch-name:hover { color: var(--accent); }
+
+.ch-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.ch-grid > div { display: flex; flex-direction: column; gap: 2px; }
+
+.ch-k {
+  font-size: 11px;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: .05em;
+}
+
+.ch-grid b {
+  font-size: 19px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Top movers */
+.movers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 14px;
+}
+
+.mover .badge-viral { background: #22c55e; }
+.mover h3 { font-size: 14px; }
+.mover .body { padding: 10px 12px 12px; gap: 6px; }
+
+@media (max-width: 600px) {
+  .dash-wrap { padding: 0 16px; margin: 16px auto 40px; }
+  .dash-title { font-size: 20px; }
+  .dash-btn { width: 100%; }
+  .kpi-row { grid-template-columns: 1fr 1fr; gap: 10px; }
+  .kpi { padding: 12px 14px; }
+  .kpi-value { font-size: 22px; }
+  .kpi-label { font-size: 11px; }
+  .dash-card { padding: 14px; }
+  .bar-svg { height: 170px; }
+  .bar-label { font-size: 18px; }
+  .movers-grid { grid-template-columns: 1fr 1fr; gap: 10px; }
+  .ch-grid b { font-size: 16px; }
+}

@@ -128,6 +128,7 @@ except Exception as e:
 
 
 @app.route('/')
+@app.route('/shorty')
 @app.route('/nauka')
 @app.route('/zwierzeta')
 @app.route('/fun')
@@ -1320,6 +1321,22 @@ ODKRYWAJ_MIN_OUTLIER = 3.0                # tryb B: min outlier_score
 ODKRYWAJ_MAX_SUBS = 50000                 # tryb B: łapanie małych kanałów
 ODKRYWAJ_MAX_DUR = 180                    # tryb A: tylko shorty (sekundy)
 
+# ---------- Parametry dashboardu (moje kanały) ----------
+# Kanały, które podsumowuje strona główna
+MY_CHANNEL_IDS = [
+    "UCxYvSVyFsAGOMzRfFhTOndQ",
+    "UCmGBQ8fr5g1sL1jCIybUf5Q",
+]
+# Jak często najwcześniej robimy nowy snapshot przy wejściu na dashboard (sekundy).
+# Przy 15 min i hojnym kliknięciu to i tak grosze: ~5 jednostek quota na pomiar.
+DASH_SNAPSHOT_MIN_INTERVAL = 900
+# Ile ostatnich uploadów z każdego kanału mierzymy (do "top movers")
+DASH_VIDEOS_PER_CHANNEL = 30
+# Jak długo trzymamy pomiary w bazie
+DASH_SNAPSHOT_KEEP_DAYS = 30
+# TTL cache odpowiedzi dashboardu (krótki — to ma być widok "na teraz")
+DASH_CACHE_TTL = 120
+
 # ---------- Parametry endpointu Hashtagi ----------
 # Tagi generyczne — dominują, zaśmiecają; edytowalna lista
 HASHTAGI_GENERYCZNE = frozenset({
@@ -1836,6 +1853,279 @@ def odkrywaj_search():
     _cache["odkrywaj_last"] = (now, payload)
     print(f"🌐 Odkrywaj [{mode}]: {len(merged)} wyników z {len(phrases)} fraz "
           f"({api_calls} zapytań Algrow, Gemini nowych: {n_new})")
+    return jsonify(payload)
+
+
+# ---------- Dashboard moich kanałów ----------
+
+def _dash_take_snapshot():
+    """Mierzy stan moich kanałów i ich ostatnich filmów. Zwraca (ok, quota, błąd).
+
+    Koszt: 1 jednostka na oba kanały (channels.list przyjmuje wiele ID),
+    1 na kanał za listę uploadów, 1 na każde 50 filmów. Razem ~5.
+    """
+    if not API_KEYS:
+        return False, 0, "Brak klucza YouTube API"
+
+    key_idx = [0]
+    quota = 0
+
+    # Stan kanałów — oba ID w jednym zapytaniu
+    ch_rows = []
+    try:
+        url = ("https://www.googleapis.com/youtube/v3/channels"
+               f"?part=snippet,statistics&id={','.join(MY_CHANNEL_IDS)}"
+               f"&key={API_KEYS[0]}")
+        res = requests.get(url, timeout=10).json()
+        quota += 1
+        if "error" in res:
+            return False, quota, res["error"].get("message", "Błąd channels.list")
+        for item in res.get("items", []):
+            st = item.get("statistics", {})
+            ch_rows.append({
+                "channel_id": item["id"],
+                "title": item["snippet"].get("title", ""),
+                "subs": int(st.get("subscriberCount", 0)),
+                "total_views": int(st.get("viewCount", 0)),
+                "video_count": int(st.get("videoCount", 0)),
+            })
+    except Exception as e:
+        return False, quota, f"channels.list: {e}"
+
+    if not ch_rows:
+        return False, quota, "Nie znaleziono kanałów — sprawdź ID"
+
+    # Ostatnie uploady każdego kanału (do przyrostów per film)
+    vid_ids_by_channel = {}
+    for ch in MY_CHANNEL_IDS:
+        try:
+            url = ("https://www.googleapis.com/youtube/v3/playlistItems"
+                   f"?part=contentDetails&playlistId=UU{ch[2:]}"
+                   f"&maxResults={DASH_VIDEOS_PER_CHANNEL}"
+                   f"&key={API_KEYS[key_idx[0] % len(API_KEYS)]}")
+            res = requests.get(url, timeout=10).json()
+            quota += 1
+            if "error" not in res:
+                vid_ids_by_channel[ch] = [
+                    i["contentDetails"]["videoId"] for i in res.get("items", [])
+                    if i["contentDetails"].get("videoId")
+                ]
+        except Exception as e:
+            print(f"⚠️ dashboard playlistItems {ch}: {e}")
+
+    all_vid_ids = [v for ids in vid_ids_by_channel.values() for v in ids]
+    vid_rows = []
+    if all_vid_ids:
+        owner_of = {v: ch for ch, ids in vid_ids_by_channel.items() for v in ids}
+        for batch in _chunk(all_vid_ids, 50):
+            try:
+                url = ("https://www.googleapis.com/youtube/v3/videos"
+                       f"?part=statistics&id={','.join(batch)}"
+                       f"&key={API_KEYS[key_idx[0] % len(API_KEYS)]}")
+                res = requests.get(url, timeout=10).json()
+                quota += 1
+                if "error" in res:
+                    continue
+                for item in res.get("items", []):
+                    st = item.get("statistics", {})
+                    vid_rows.append({
+                        "video_id": item["id"],
+                        "channel_id": owner_of.get(item["id"], ""),
+                        "views": int(st.get("viewCount", 0)),
+                        "likes": int(st.get("likeCount", 0)),
+                        "comments": int(st.get("commentCount", 0)),
+                    })
+            except Exception as e:
+                print(f"⚠️ dashboard videos batch: {e}")
+
+    try:
+        db.save_channel_snapshots(ch_rows)
+        db.save_video_snapshots(vid_rows)
+    except Exception as e:
+        return False, quota, f"Zapis snapshotu: {e}"
+
+    print(f"📊 Dashboard snapshot: {len(ch_rows)} kanałów, "
+          f"{len(vid_rows)} filmów, ~{quota} quota")
+    return True, quota, None
+
+
+@app.route('/api/dashboard/snapshot', methods=['POST'])
+def dashboard_snapshot():
+    """Wymusza pomiar. Wskaż tu zewnętrzny cron (np. co godzinę), żeby wykres rósł."""
+    ok, quota, err = _dash_take_snapshot()
+    _cache.pop("dashboard", None)
+    if not ok:
+        return jsonify({"ok": False, "error": err, "quota_used": quota}), 200
+    try:
+        db.prune_snapshots(DASH_SNAPSHOT_KEEP_DAYS)
+    except Exception as e:
+        print(f"⚠️ prune_snapshots: {e}")
+    return jsonify({"ok": True, "quota_used": quota})
+
+
+def _dash_window(latest, minutes, field):
+    """Przyrost danego pola względem pomiaru sprzed 'minutes' minut.
+
+    Zwraca None gdy nie ma jeszcze pomiaru z tamtego momentu — wtedy UI
+    pokazuje "zbieram dane" zamiast kłamać zerem.
+    """
+    then = db.get_snapshot_at(MY_CHANNEL_IDS, minutes)
+    if not then:
+        return None
+    total = 0
+    matched = 0
+    for ch_id, now_snap in latest.items():
+        prev = then.get(ch_id)
+        if not prev:
+            continue
+        total += int(now_snap[field]) - int(prev[field])
+        matched += 1
+    return total if matched else None
+
+
+@app.route('/api/dashboard')
+def get_dashboard():
+    now = time.time()
+    force = request.args.get("force") == "1"
+
+    cached = _cache.get("dashboard")
+    if cached and not force and now - cached[0] < DASH_CACHE_TTL:
+        payload = dict(cached[1])
+        payload["cached"] = True
+        return jsonify(payload)
+
+    quota_used = 0
+    snap_error = None
+
+    # Snapshot tylko gdy poprzedni jest wystarczająco stary (albo wymuszony)
+    try:
+        age = db.last_snapshot_age(MY_CHANNEL_IDS)
+    except Exception as e:
+        return jsonify({"error": f"Baza: {e}", "channels": []}), 200
+
+    if age is None or age > DASH_SNAPSHOT_MIN_INTERVAL or force:
+        ok, quota_used, snap_error = _dash_take_snapshot()
+        if ok:
+            try:
+                db.prune_snapshots(DASH_SNAPSHOT_KEEP_DAYS)
+            except Exception as e:
+                print(f"⚠️ prune_snapshots: {e}")
+
+    try:
+        latest = db.get_latest_channel_snapshots(MY_CHANNEL_IDS)
+        series = db.get_channel_snapshot_series(MY_CHANNEL_IDS, hours=48)
+        hourly = db.get_hourly_view_series(MY_CHANNEL_IDS, hours=48)
+        vid_deltas_24h = db.get_video_deltas(MY_CHANNEL_IDS, 1440)
+        age = db.last_snapshot_age(MY_CHANNEL_IDS)
+    except Exception as e:
+        return jsonify({"error": f"Baza: {e}", "channels": []}), 200
+
+    if not latest:
+        return jsonify({
+            "channels": [], "snapshot_count": 0, "quota_used": quota_used,
+            "error": snap_error,
+            "message": "Brak pomiarów. Pierwszy snapshot powinien zrobić się sam — "
+                       "odśwież stronę albo kliknij Zmierz teraz.",
+        })
+
+    # Przyrosty w oknach czasowych
+    windows = {}
+    for label, minutes in (("60m", 60), ("24h", 1440), ("48h", 2880), ("7d", 10080)):
+        windows[label] = {
+            "views": _dash_window(latest, minutes, "total_views"),
+            "subs": _dash_window(latest, minutes, "subs"),
+        }
+
+    # Przyrost per godzina — różnice kolejnych punktów z serii godzinowej
+    hourly_delta = []
+    for i in range(1, len(hourly)):
+        hourly_delta.append({
+            "hour": hourly[i]["hour"],
+            "views": max(hourly[i]["total_views"] - hourly[i - 1]["total_views"], 0),
+        })
+
+    # Per kanał: stan + przyrosty 24h
+    then_24h = db.get_snapshot_at(MY_CHANNEL_IDS, 1440)
+    channels = []
+    for ch_id in MY_CHANNEL_IDS:
+        snap = latest.get(ch_id)
+        if not snap:
+            continue
+        prev = then_24h.get(ch_id)
+        channels.append({
+            "channel_id": ch_id,
+            "title": snap.get("title") or ch_id,
+            "url": f"https://www.youtube.com/channel/{ch_id}",
+            "subs": int(snap["subs"]),
+            "total_views": int(snap["total_views"]),
+            "video_count": int(snap["video_count"]),
+            "views_24h": (int(snap["total_views"]) - int(prev["total_views"])) if prev else None,
+            "subs_24h": (int(snap["subs"]) - int(prev["subs"])) if prev else None,
+            "taken_at": snap["taken_at"],
+        })
+
+    # Top movers — filmy z największym przyrostem wyświetleń w 24h
+    movers = []
+    if vid_deltas_24h:
+        top_ids = sorted(vid_deltas_24h, key=lambda k: vid_deltas_24h[k]["delta"],
+                         reverse=True)[:12]
+        meta = {}
+        try:
+            rows = db.get_all_video_metadata()
+            meta = {r["video_id"]: r for r in rows if r["video_id"] in set(top_ids)}
+        except Exception as e:
+            print(f"⚠️ dashboard movers metadata: {e}")
+        missing = [v for v in top_ids if v not in meta]
+        if missing and API_KEYS:
+            # Dociągnij tytuły/miniatury tych, których nie mamy w metadanych
+            key_idx = [0]
+            fetched, q = _fetch_video_details_batch(missing, key_idx)
+            quota_used += q
+            for v in fetched:
+                meta[v["id"]] = {
+                    "video_id": v["id"], "title": v["title"],
+                    "thumbnail": v["thumbnail"], "duration": v["duration"],
+                    "channel": v["channel"], "published": v["published"],
+                }
+            try:
+                db.upsert_video_metadata(fetched, "dashboard")
+            except Exception as e:
+                print(f"⚠️ upsert dashboard movers: {e}")
+        for vid in top_ids:
+            d = vid_deltas_24h[vid]
+            if d["delta"] <= 0:
+                continue
+            m = meta.get(vid) or {}
+            movers.append({
+                "id": vid,
+                "title": m.get("title") or "(brak tytułu)",
+                "channel": m.get("channel") or "",
+                "thumbnail": m.get("thumbnail") or f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+                "url": f"https://www.youtube.com/shorts/{vid}",
+                "duration": m.get("duration") or "",
+                "published": m.get("published") or "",
+                "views": d["views_now"],
+                "delta_24h": d["delta"],
+            })
+
+    payload = {
+        "channels": channels,
+        "totals": {
+            "subs": sum(c["subs"] for c in channels),
+            "views": sum(c["total_views"] for c in channels),
+            "videos": sum(c["video_count"] for c in channels),
+        },
+        "windows": windows,
+        "hourly": hourly_delta,
+        "series": series,
+        "movers": movers,
+        "snapshot_count": len(series),
+        "snapshot_age_sec": int(age) if age is not None else None,
+        "quota_used": quota_used,
+        "error": snap_error,
+        "cached": False,
+    }
+    _cache["dashboard"] = (now, payload)
     return jsonify(payload)
 
 

@@ -82,6 +82,38 @@ def init_db():
                 fetched_at  TIMESTAMPTZ DEFAULT now()
             );
         """)
+        # Snapshoty dla dashboardu — YouTube API nie daje historii wyświetleń,
+        # więc budujemy ją sami i liczymy przyrosty jako różnice między pomiarami.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS channel_snapshots (
+                id           SERIAL PRIMARY KEY,
+                channel_id   TEXT NOT NULL,
+                title        TEXT,
+                subs         BIGINT DEFAULT 0,
+                total_views  BIGINT DEFAULT 0,
+                video_count  BIGINT DEFAULT 0,
+                taken_at     TIMESTAMPTZ DEFAULT now()
+            );
+        """)
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_chsnap_ch_time
+            ON channel_snapshots (channel_id, taken_at DESC);
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS video_snapshots (
+                id          SERIAL PRIMARY KEY,
+                video_id    TEXT NOT NULL,
+                channel_id  TEXT,
+                views       BIGINT DEFAULT 0,
+                likes       BIGINT DEFAULT 0,
+                comments    BIGINT DEFAULT 0,
+                taken_at    TIMESTAMPTZ DEFAULT now()
+            );
+        """)
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_vidsnap_vid_time
+            ON video_snapshots (video_id, taken_at DESC);
+        """)
         conn.commit()
 
 
@@ -310,6 +342,209 @@ def get_saved_ids():
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("SELECT video_id FROM saved_shorts")
         return [row[0] for row in cur.fetchall()]
+
+
+# ---------- Snapshoty dashboardu ----------
+
+def save_channel_snapshots(rows):
+    """Zapisuje pomiary kanałów: lista {channel_id, title, subs, total_views, video_count}."""
+    if not rows:
+        return
+    with get_conn() as conn, conn.cursor() as cur:
+        psycopg2.extras.execute_values(
+            cur,
+            """INSERT INTO channel_snapshots
+               (channel_id, title, subs, total_views, video_count) VALUES %s""",
+            [(r["channel_id"], r.get("title"), int(r.get("subs") or 0),
+              int(r.get("total_views") or 0), int(r.get("video_count") or 0))
+             for r in rows]
+        )
+        conn.commit()
+
+
+def save_video_snapshots(rows):
+    """Zapisuje pomiary filmów: lista {video_id, channel_id, views, likes, comments}."""
+    if not rows:
+        return
+    with get_conn() as conn, conn.cursor() as cur:
+        psycopg2.extras.execute_values(
+            cur,
+            """INSERT INTO video_snapshots
+               (video_id, channel_id, views, likes, comments) VALUES %s""",
+            [(r["video_id"], r.get("channel_id"), int(r.get("views") or 0),
+              int(r.get("likes") or 0), int(r.get("comments") or 0))
+             for r in rows]
+        )
+        conn.commit()
+
+
+def last_snapshot_age(channel_ids):
+    """Wiek najnowszego snapshotu w sekundach, albo None gdy nie ma żadnego."""
+    if not channel_ids:
+        return None
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT EXTRACT(EPOCH FROM (now() - MAX(taken_at))) "
+            "FROM channel_snapshots WHERE channel_id = ANY(%s)",
+            (list(channel_ids),)
+        )
+        row = cur.fetchone()
+        return float(row[0]) if row and row[0] is not None else None
+
+
+def get_channel_snapshot_series(channel_ids, hours=48):
+    """Zwraca pomiary kanałów z ostatnich N godzin, rosnąco po czasie."""
+    if not channel_ids:
+        return []
+    with get_conn() as conn, conn.cursor(
+        cursor_factory=psycopg2.extras.RealDictCursor
+    ) as cur:
+        cur.execute(
+            """SELECT channel_id, title, subs, total_views, video_count, taken_at
+               FROM channel_snapshots
+               WHERE channel_id = ANY(%s) AND taken_at >= now() - (%s || ' hours')::interval
+               ORDER BY taken_at ASC""",
+            (list(channel_ids), str(int(hours)))
+        )
+        out = []
+        for r in cur.fetchall():
+            d = dict(r)
+            d["taken_at"] = d["taken_at"].isoformat()
+            out.append(d)
+        return out
+
+
+def get_snapshot_at(channel_ids, minutes_ago):
+    """Dla każdego kanału zwraca pomiar najbliższy momentowi 'minutes_ago' minut temu.
+
+    Szuka najnowszego pomiaru NIE PÓŹNIEJSZEGO niż ten moment — dzięki temu
+    przyrost liczony jest względem faktycznej przeszłości, nie interpolacji.
+    """
+    if not channel_ids:
+        return {}
+    with get_conn() as conn, conn.cursor(
+        cursor_factory=psycopg2.extras.RealDictCursor
+    ) as cur:
+        cur.execute(
+            """SELECT DISTINCT ON (channel_id)
+                      channel_id, subs, total_views, video_count, taken_at
+               FROM channel_snapshots
+               WHERE channel_id = ANY(%s)
+                 AND taken_at <= now() - (%s || ' minutes')::interval
+               ORDER BY channel_id, taken_at DESC""",
+            (list(channel_ids), str(int(minutes_ago)))
+        )
+        out = {}
+        for r in cur.fetchall():
+            d = dict(r)
+            d["taken_at"] = d["taken_at"].isoformat()
+            out[d["channel_id"]] = d
+        return out
+
+
+def get_latest_channel_snapshots(channel_ids):
+    """Najnowszy pomiar każdego kanału."""
+    if not channel_ids:
+        return {}
+    with get_conn() as conn, conn.cursor(
+        cursor_factory=psycopg2.extras.RealDictCursor
+    ) as cur:
+        cur.execute(
+            """SELECT DISTINCT ON (channel_id)
+                      channel_id, title, subs, total_views, video_count, taken_at
+               FROM channel_snapshots
+               WHERE channel_id = ANY(%s)
+               ORDER BY channel_id, taken_at DESC""",
+            (list(channel_ids),)
+        )
+        out = {}
+        for r in cur.fetchall():
+            d = dict(r)
+            d["taken_at"] = d["taken_at"].isoformat()
+            out[d["channel_id"]] = d
+        return out
+
+
+def get_video_deltas(channel_ids, minutes_ago):
+    """Przyrost wyświetleń per film od pomiaru sprzed 'minutes_ago' minut.
+
+    Zwraca dict video_id -> {views_then, views_now, delta}.
+    """
+    if not channel_ids:
+        return {}
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """WITH now_snap AS (
+                 SELECT DISTINCT ON (video_id) video_id, views
+                 FROM video_snapshots
+                 WHERE channel_id = ANY(%s)
+                 ORDER BY video_id, taken_at DESC
+               ), then_snap AS (
+                 SELECT DISTINCT ON (video_id) video_id, views
+                 FROM video_snapshots
+                 WHERE channel_id = ANY(%s)
+                   AND taken_at <= now() - (%s || ' minutes')::interval
+                 ORDER BY video_id, taken_at DESC
+               )
+               SELECT n.video_id, t.views AS views_then, n.views AS views_now
+               FROM now_snap n JOIN then_snap t ON t.video_id = n.video_id""",
+            (list(channel_ids), list(channel_ids), str(int(minutes_ago)))
+        )
+        return {
+            row[0]: {
+                "views_then": int(row[1]),
+                "views_now": int(row[2]),
+                "delta": int(row[2]) - int(row[1]),
+            }
+            for row in cur.fetchall()
+        }
+
+
+def get_hourly_view_series(channel_ids, hours=48):
+    """Suma wyświetleń wszystkich kanałów zagregowana do pełnych godzin.
+
+    Zwraca listę {hour, total_views} rosnąco — podstawa do słupków przyrostu.
+    """
+    if not channel_ids:
+        return []
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """WITH per_hour AS (
+                 SELECT DISTINCT ON (channel_id, date_trunc('hour', taken_at))
+                        channel_id,
+                        date_trunc('hour', taken_at) AS hour,
+                        total_views
+                 FROM channel_snapshots
+                 WHERE channel_id = ANY(%s)
+                   AND taken_at >= now() - (%s || ' hours')::interval
+                 ORDER BY channel_id, date_trunc('hour', taken_at), taken_at DESC
+               )
+               SELECT hour, SUM(total_views) AS total
+               FROM per_hour
+               GROUP BY hour
+               HAVING COUNT(DISTINCT channel_id) = %s
+               ORDER BY hour ASC""",
+            (list(channel_ids), str(int(hours)), len(channel_ids))
+        )
+        return [{"hour": row[0].isoformat(), "total_views": int(row[1])}
+                for row in cur.fetchall()]
+
+
+def prune_snapshots(keep_days=30):
+    """Usuwa stare pomiary, żeby tabele nie rosły bez końca."""
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM channel_snapshots WHERE taken_at < now() - (%s || ' days')::interval",
+            (str(int(keep_days)),)
+        )
+        a = cur.rowcount
+        cur.execute(
+            "DELETE FROM video_snapshots WHERE taken_at < now() - (%s || ' days')::interval",
+            (str(int(keep_days)),)
+        )
+        b = cur.rowcount
+        conn.commit()
+        return a + b
 
 
 # ---------- Kraje kanałów ----------
