@@ -252,6 +252,108 @@ def _parse_video_details(items):
     return videos
 
 
+# Ustawiane na True, gdy projekt nie ma jeszcze metody videos:batchGetStats
+_batch_stats_unavailable = False
+
+
+def _batch_get_stats(video_ids, key_index_ref):
+    """Pobiera SAME statystyki filmów metodą videos:batchGetStats.
+
+    Ta metoda ma własny worek quota (1 jednostka na wywołanie, 10 000 wywołań
+    na dobę i 600 na minutę), niezależny od głównego limitu — więc odświeżanie
+    statystyk nie zjada quoty potrzebnej na szukanie nowych filmów.
+
+    Zwraca (dict video_id -> {views, likes, comments, duration, published},
+    zużyta quota, czy_uzyto_nowej_metody).
+
+    UWAGA: batchGetStats zwraca wyłącznie statystyki — w snippet jest tylko
+    publishTime, bez tytułu, kanału, miniatury i tagów. Do odkrywania filmów
+    nadal trzeba videos.list (patrz _fetch_video_details_batch).
+    """
+    global _batch_stats_unavailable
+    out = {}
+    quota = 0
+    if not video_ids or not API_KEYS:
+        return out, quota, False
+
+    # Bez deduplikacji te same ID z dwóch kanałów poszłyby w osobnych paczkach
+    uniq = list(dict.fromkeys(video_ids))
+
+    # Raz stwierdzony brak metody pamiętamy — inaczej każdy pomiar marnowałby
+    # jedną jednostkę na próbę, która i tak skończy się błędem 404
+    if _batch_stats_unavailable:
+        rows, q = _fetch_stats_legacy(uniq, key_index_ref)
+        return rows, q, False
+
+    used_new = True
+    for batch in _chunk(uniq, 50):
+        for attempt in range(len(API_KEYS)):
+            key = API_KEYS[key_index_ref[0] % len(API_KEYS)]
+            try:
+                url = ("https://youtube.googleapis.com/youtube/v3/videos:batchGetStats"
+                       f"?part=statistics,contentDetails,snippet"
+                       f"&id={','.join(batch)}&key={key}")
+                res = requests.get(url, timeout=10)
+                payload = res.json()
+                quota += 1
+                if res.status_code in (400, 403, 404) or "error" in payload:
+                    msg = (payload.get("error", {}) or {}).get("message", res.status_code)
+                    # Metoda jest nowa — gdy projekt jej nie ma, wracamy do videos.list
+                    if res.status_code in (400, 404):
+                        _batch_stats_unavailable = True
+                        print(f"ℹ️ batchGetStats niedostępne ({msg}) — "
+                              "przechodzę na videos.list do końca życia procesu")
+                        rows, q = _fetch_stats_legacy(uniq, key_index_ref)
+                        return rows, quota + q, False
+                    key_index_ref[0] += 1
+                    continue
+                for item in payload.get("items", []):
+                    st = item.get("statistics", {}) or {}
+                    out[item["id"]] = {
+                        "views": int(st.get("viewCount", 0) or 0),
+                        "likes": int(st.get("likeCount", 0) or 0),
+                        "comments": int(st.get("commentCount", 0) or 0),
+                        "duration": (item.get("contentDetails", {}) or {}).get("duration", ""),
+                        "published": (item.get("snippet", {}) or {}).get("publishTime", ""),
+                    }
+                break
+            except Exception as e:
+                print(f"⚠️ batchGetStats batch: {e}")
+                key_index_ref[0] += 1
+    return out, quota, used_new
+
+
+def _fetch_stats_legacy(video_ids, key_index_ref):
+    """Awaryjna ścieżka: te same statystyki przez videos.list (główna quota)."""
+    out = {}
+    quota = 0
+    for batch in _chunk(list(video_ids), 50):
+        for _ in range(len(API_KEYS)):
+            try:
+                url = ("https://www.googleapis.com/youtube/v3/videos"
+                       f"?part=statistics,contentDetails&id={','.join(batch)}"
+                       f"&key={API_KEYS[key_index_ref[0] % len(API_KEYS)]}")
+                res = requests.get(url, timeout=10).json()
+                quota += 1
+                if "error" in res:
+                    key_index_ref[0] += 1
+                    continue
+                for item in res.get("items", []):
+                    st = item.get("statistics", {}) or {}
+                    out[item["id"]] = {
+                        "views": int(st.get("viewCount", 0) or 0),
+                        "likes": int(st.get("likeCount", 0) or 0),
+                        "comments": int(st.get("commentCount", 0) or 0),
+                        "duration": (item.get("contentDetails", {}) or {}).get("duration", ""),
+                        "published": "",
+                    }
+                break
+            except Exception as e:
+                print(f"⚠️ videos.list stats batch: {e}")
+                key_index_ref[0] += 1
+    return out, quota
+
+
 def _fetch_video_details_batch(video_ids, key_index_ref):
     """Pobiera szczegóły filmów w batchach po 50. Modyfikuje key_index_ref[0]."""
     videos = []
@@ -1334,8 +1436,11 @@ MY_CHANNEL_IDS = [
 # Jak często najwcześniej robimy nowy snapshot przy wejściu na dashboard (sekundy).
 # Przy 15 min i hojnym kliknięciu to i tak grosze: ~5 jednostek quota na pomiar.
 DASH_SNAPSHOT_MIN_INTERVAL = 900
-# Ile ostatnich uploadów z każdego kanału mierzymy (do "top movers")
-DASH_VIDEOS_PER_CHANNEL = 30
+# Ile ostatnich uploadów z każdego kanału mierzymy (do "top movers").
+# Statystyki idą przez videos:batchGetStats z własnego worka quota, a
+# playlistItems kosztuje 1 jednostkę niezależnie od maxResults — więc
+# podniesienie z 30 na 50 nie kosztuje nic z głównego limitu.
+DASH_VIDEOS_PER_CHANNEL = 50
 # Jak długo trzymamy pomiary w bazie
 DASH_SNAPSHOT_KEEP_DAYS = 30
 # TTL cache odpowiedzi dashboardu (krótki — to ma być widok "na teraz")
@@ -1932,28 +2037,21 @@ def _dash_take_snapshot():
 
     all_vid_ids = [v for ids in vid_ids_by_channel.values() for v in ids]
     vid_rows = []
+    stats_bucket = None
     if all_vid_ids:
         owner_of = {v: ch for ch, ids in vid_ids_by_channel.items() for v in ids}
-        for batch in _chunk(all_vid_ids, 50):
-            try:
-                url = ("https://www.googleapis.com/youtube/v3/videos"
-                       f"?part=statistics&id={','.join(batch)}"
-                       f"&key={API_KEYS[key_idx[0] % len(API_KEYS)]}")
-                res = requests.get(url, timeout=10).json()
-                quota += 1
-                if "error" in res:
-                    continue
-                for item in res.get("items", []):
-                    st = item.get("statistics", {})
-                    vid_rows.append({
-                        "video_id": item["id"],
-                        "channel_id": owner_of.get(item["id"], ""),
-                        "views": int(st.get("viewCount", 0)),
-                        "likes": int(st.get("likeCount", 0)),
-                        "comments": int(st.get("commentCount", 0)),
-                    })
-            except Exception as e:
-                print(f"⚠️ dashboard videos batch: {e}")
+        # Dedykowany worek quota — nie rusza limitu potrzebnego na szukanie filmów
+        stats, q, used_new = _batch_get_stats(all_vid_ids, key_idx)
+        quota += q
+        stats_bucket = "batchGetStats" if used_new else "videos.list"
+        for vid, s in stats.items():
+            vid_rows.append({
+                "video_id": vid,
+                "channel_id": owner_of.get(vid, ""),
+                "views": s["views"],
+                "likes": s["likes"],
+                "comments": s["comments"],
+            })
 
     try:
         db.save_channel_snapshots(ch_rows)
@@ -1962,7 +2060,8 @@ def _dash_take_snapshot():
         return False, quota, f"Zapis snapshotu: {e}"
 
     print(f"📊 Dashboard snapshot: {len(ch_rows)} kanałów, "
-          f"{len(vid_rows)} filmów, ~{quota} quota")
+          f"{len(vid_rows)} filmów, ~{quota} quota"
+          + (f" (statystyki: {stats_bucket})" if stats_bucket else ""))
     return True, quota, None
 
 
