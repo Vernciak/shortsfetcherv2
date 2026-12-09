@@ -1,6 +1,6 @@
 print("✅ Ładuję mój właściwy main.py")
 from flask import Flask, jsonify, send_from_directory, request, Response
-import os, json, requests, time, statistics, re
+import os, json, requests, time, statistics, re, threading
 from dotenv import load_dotenv
 import isodate
 import db
@@ -79,8 +79,11 @@ AI_PRESCORE_MIN = 3
 AI_DESC_CHARS = 120
 # Ile filmów z /commentary przepuszczamy przez Gemini na jedno kliknięcie
 # "Dodaj z Commentary". Zero quota YouTube — pula jest już pobrana.
-# Trzymaj poniżej ~200, inaczej request może przekroczyć limit czasu workera.
-AI_FROM_COMMENTARY_LIMIT = 100
+# 50 filmów = 2 paczki po 25, czyli ~15 s przy wolnym Gemini. Przy 100 (4 paczki)
+# request potrafił przekroczyć limit czasu workera i kończył się błędem.
+AI_FROM_COMMENTARY_LIMIT = 50
+# Twardy sufit — nawet gdy frontend poprosi o więcej
+AI_FROM_COMMENTARY_MAX = 100
 
 # Lekkie anty-wzorce dla preselekcji przed Gemini (tylko oczywiste przypadki)
 _AI_HARD_REJECT = [
@@ -890,7 +893,8 @@ def ai_from_commentary():
     """
     body = request.get_json(silent=True) or {}
     days = float(body.get("days") if body.get("days") is not None else 3)
-    limit = min(int(body.get("limit") or AI_FROM_COMMENTARY_LIMIT), 200)
+    limit = min(int(body.get("limit") or AI_FROM_COMMENTARY_LIMIT),
+                AI_FROM_COMMENTARY_MAX)
     sort_by = body.get("sort") or "views"
 
     candidates, source = _commentary_candidates(days)
@@ -1880,12 +1884,25 @@ def _dash_take_snapshot():
         quota += 1
         if "error" in res:
             return False, quota, res["error"].get("message", "Błąd channels.list")
+        # Kanał może ukrywać licznik subskrypcji, a wtedy API nie zwraca
+        # subscriberCount. Zapisanie 0 psułoby sumy i dawało absurdalne ujemne
+        # przyrosty, więc w takim razie przepisujemy ostatnią znaną wartość.
+        try:
+            prev = db.get_latest_channel_snapshots(MY_CHANNEL_IDS)
+        except Exception:
+            prev = {}
         for item in res.get("items", []):
             st = item.get("statistics", {})
+            ch_id = item["id"]
+            if "subscriberCount" in st:
+                subs = int(st["subscriberCount"])
+            else:
+                subs = int(prev.get(ch_id, {}).get("subs") or 0)
+                print(f"ℹ️ {ch_id} ukrywa liczbę subskrypcji — przepisuję {subs}")
             ch_rows.append({
-                "channel_id": item["id"],
+                "channel_id": ch_id,
                 "title": item["snippet"].get("title", ""),
-                "subs": int(st.get("subscriberCount", 0)),
+                "subs": subs,
                 "total_views": int(st.get("viewCount", 0)),
                 "video_count": int(st.get("videoCount", 0)),
             })
@@ -1949,6 +1966,34 @@ def _dash_take_snapshot():
     return True, quota, None
 
 
+_dash_snap_lock = threading.Lock()
+
+
+def _dash_snapshot_async():
+    """Zleca pomiar w wątku w tle, żeby request nie czekał na YouTube.
+
+    Blokada gwarantuje jeden pomiar naraz — bez niej kilka równoległych wejść
+    na dashboard odpaliłoby kilka pomiarów i niepotrzebnie zjadło quota.
+    """
+    if _dash_snap_lock.locked():
+        return False
+
+    def _run():
+        with _dash_snap_lock:
+            try:
+                ok, quota, err = _dash_take_snapshot()
+                if ok:
+                    db.prune_snapshots(DASH_SNAPSHOT_KEEP_DAYS)
+                    _cache.pop("dashboard", None)
+                else:
+                    print(f"⚠️ Pomiar w tle nieudany: {err}")
+            except Exception as e:
+                print(f"⚠️ Pomiar w tle wyjątek: {e}")
+
+    threading.Thread(target=_run, daemon=True).start()
+    return True
+
+
 @app.route('/api/dashboard/snapshot', methods=['POST'])
 def dashboard_snapshot():
     """Wymusza pomiar. Wskaż tu zewnętrzny cron (np. co godzinę), żeby wykres rósł."""
@@ -1997,19 +2042,26 @@ def get_dashboard():
     quota_used = 0
     snap_error = None
 
-    # Snapshot tylko gdy poprzedni jest wystarczająco stary (albo wymuszony)
     try:
         age = db.last_snapshot_age(MY_CHANNEL_IDS)
     except Exception as e:
         return jsonify({"error": f"Baza: {e}", "channels": []}), 200
 
-    if age is None or age > DASH_SNAPSHOT_MIN_INTERVAL or force:
+    # Pomiar robi 4+ wywołań do YouTube po kolei. Gdy API odpowiada wolno,
+    # blokowanie na nim przekraczało limit czasu workera i strona zwracała błąd.
+    # Dlatego ładowanie dashboardu NIGDY nie czeka na pomiar — zleca go w tle
+    # i rysuje to, co jest już w bazie. Nowy pomiar widać przy kolejnym wejściu.
+    # Jedyny wyjątek: pierwsze uruchomienie, gdy w bazie nie ma jeszcze nic.
+    is_first_run = age is None
+    if is_first_run or force:
         ok, quota_used, snap_error = _dash_take_snapshot()
         if ok:
             try:
                 db.prune_snapshots(DASH_SNAPSHOT_KEEP_DAYS)
             except Exception as e:
                 print(f"⚠️ prune_snapshots: {e}")
+    elif age > DASH_SNAPSHOT_MIN_INTERVAL:
+        _dash_snapshot_async()
 
     try:
         latest = db.get_latest_channel_snapshots(MY_CHANNEL_IDS)
@@ -2071,8 +2123,7 @@ def get_dashboard():
                          reverse=True)[:12]
         meta = {}
         try:
-            rows = db.get_all_video_metadata()
-            meta = {r["video_id"]: r for r in rows if r["video_id"] in set(top_ids)}
+            meta = db.get_video_metadata_by_ids(top_ids)
         except Exception as e:
             print(f"⚠️ dashboard movers metadata: {e}")
         missing = [v for v in top_ids if v not in meta]

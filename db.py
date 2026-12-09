@@ -609,6 +609,20 @@ def upsert_video_metadata(videos, source):
         conn.commit()
 
 
+def get_video_metadata_by_ids(video_ids):
+    """Metadane tylko wskazanych filmów — zamiast ciągnięcia całej tabeli."""
+    if not video_ids:
+        return {}
+    with get_conn() as conn, conn.cursor(
+        cursor_factory=psycopg2.extras.RealDictCursor
+    ) as cur:
+        cur.execute(
+            "SELECT * FROM video_metadata WHERE video_id = ANY(%s)",
+            (list(video_ids),)
+        )
+        return {r["video_id"]: dict(r) for r in cur.fetchall()}
+
+
 def get_all_video_metadata():
     """Zwraca wszystkie wiersze z video_metadata posortowane malejąco po wyświetleniach."""
     with get_conn() as conn, conn.cursor(
