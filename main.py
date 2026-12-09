@@ -90,8 +90,11 @@ AI_FROM_COMMENTARY_MAX = 100
 # podobieństwo liczymy semantycznie z tytułu. Model wykrywamy automatycznie
 # przez ListModels (szukamy takiego, który wspiera embedContent), bo nazwy
 # modeli Google zmienia; EMBED_MODEL_HINTS to tylko kolejność preferencji.
-EMBED_MODEL_HINTS = ["gemini-embedding-001", "text-embedding-005",
-                     "text-embedding-004", "embedding-001"]
+# Kolejność preferencji. gemini-embedding-2 jest droższy ($0.20 vs $0.15 za 1 mln
+# tokenów), ale przy osadzaniu samych tytułów różnica na całej bazie 50 tys.
+# filmów to ~4 centy, a nowszy model lepiej radzi sobie z 13 językami naraz.
+EMBED_MODEL_HINTS = ["gemini-embedding-2", "gemini-embedding-001",
+                     "text-embedding-005", "text-embedding-004", "embedding-001"]
 # 128 wymiarów wystarcza dla krótkich tytułów, a o połowę skraca czas
 # zapytania o podobne (zmierzone: 256 wymiarów = ~580 ms przy 20 tys. filmów)
 EMBED_DIM = 128
@@ -1143,14 +1146,40 @@ def list_gemini_models():
     if not GEMINI_API_KEY:
         return jsonify({"error": "Brak GEMINI_API_KEY"})
     try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
-        res = requests.get(url, timeout=15).json()
-        models = [
-            {"name": m.get("name"), "displayName": m.get("displayName")}
-            for m in res.get("models", [])
-            if "generateContent" in m.get("supportedGenerationMethods", [])
-        ]
-        return jsonify({"current_model": GEMINI_MODEL, "available": models})
+        url = ("https://generativelanguage.googleapis.com/v1beta/models"
+               f"?key={GEMINI_API_KEY}&pageSize=200")
+        res = requests.get(url, timeout=20).json()
+        if "models" not in res:
+            return jsonify({"error": (res.get("error", {}) or {}).get("message", "brak odpowiedzi")})
+
+        gen, emb, other = [], [], []
+        for m in res.get("models", []):
+            methods = m.get("supportedGenerationMethods") or []
+            entry = {
+                "name": (m.get("name") or "").replace("models/", ""),
+                "displayName": m.get("displayName"),
+                "inputTokenLimit": m.get("inputTokenLimit"),
+            }
+            if "embedContent" in methods or "batchEmbedContents" in methods:
+                emb.append(entry)
+            elif "generateContent" in methods:
+                gen.append(entry)
+            else:
+                other.append({**entry, "methods": methods})
+
+        used_gen = [m["name"] for m in gen if m["name"].startswith(GEMINI_MODEL)]
+        return jsonify({
+            "uzywany_do_klasyfikacji": GEMINI_MODEL,
+            "klasyfikacja_dostepna": bool(used_gen) or any(
+                GEMINI_MODEL in m["name"] for m in gen),
+            "uzywany_do_osadzania": _embed_model_resolved or "(jeszcze nie wykryty)",
+            "preferencje_osadzania": EMBED_MODEL_HINTS,
+            "liczby": {"generowanie": len(gen), "osadzanie": len(emb),
+                       "inne": len(other)},
+            "modele_generowania": gen,
+            "modele_osadzania": emb,
+            "pozostale": other,
+        })
     except Exception as e:
         return jsonify({"error": str(e)})
 
