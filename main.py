@@ -171,7 +171,6 @@ except Exception as e:
 @app.route('/ai')
 @app.route('/saved')
 @app.route('/hashtagi')
-@app.route('/algrow')
 @app.route('/odkrywaj')
 @app.route('/manage')
 def index():
@@ -1423,33 +1422,20 @@ def get_ai():
 
 # ---------- Zapisane shorty ----------
 
-# ---------- Parametry Algrow (API do odkrywania; search darmowy w planie, limit/h) ----------
-ALGROW_API_KEY = os.getenv("ALGROW_API_KEY")
-# Bazowy URL REST (docs: https://algrow.online/api/docs)
-ALGROW_API_BASE = os.getenv("ALGROW_API_BASE", "https://api.algrow.online")
-# Ścieżki endpointów (potwierdzone w docs)
-ALGROW_EP_VIRAL_VIDEOS = "/api/viral-videos/search"
-ALGROW_EP_SHORTS_CHANNELS = "/api/channels/search"   # wymaga q
-ALGROW_EP_CHANNEL_TRENDS = "/api/channel-trends"     # browse bez q
-# Mocny cache — API kosztuje kredyty (6h)
-ALGROW_CACHE_TTL = 21600
-# Domyślne progi wyszukiwania (edytowalne)
-ALGROW_MIN_OUTLIER = 3.0        # film zrobił >= 3x normy swojego kanału
-ALGROW_UPLOADED_DAYS = 7        # z ostatnich 7 dni
-ALGROW_MIN_VIEWS = 10000        # min. wyświetleń filmu
-ALGROW_CH_MAX_SUBS = 10000      # sekcja B: kanały do 10k subów
-ALGROW_CH_MAX_AGE = 90          # sekcja B: kanały młodsze niż 90 dni
-ALGROW_TIMEOUT = 60      # pierwsze zapytanie bywa wolne
-ALGROW_RETRIES = 2       # ponowienia przy timeout
-
-# ---------- Parametry podstrony Odkrywaj ----------
-ALGROW_EP_SEARCH = "/api/search"          # cały YouTube (sync, bez outlier_score)
-ODKRYWAJ_CACHE_TTL = 21600                # 6h — cache per (tryb, fraza, filtry)
-ODKRYWAJ_MAX_PHRASES = 5                  # max fraz na jedno wyszukanie multi
+# ---------- Parametry podstrony Odkrywaj (YouTube search.list) ----------
+# search.list ma WŁASNY worek quota (zmiana z 1 czerwca 2026): 1 jednostka za
+# wywołanie, domyślnie 100 wywołań na dobę na projekt, niezależnie od głównych
+# 10 000. Statystyki dociągamy przez videos:batchGetStats, który ma kolejny
+# osobny worek — więc odkrywanie nie zjada quoty potrzebnej na trendy.
+ODKRYWAJ_CACHE_TTL = 21600                # 6h — cache per (fraza + filtry)
+ODKRYWAJ_MAX_PHRASES = 5                  # max fraz na jedno wyszukanie
 ODKRYWAJ_DAYS = 7                         # domyślny okres (dni)
-ODKRYWAJ_MIN_OUTLIER = 3.0                # tryb B: min outlier_score
-ODKRYWAJ_MAX_SUBS = 50000                 # tryb B: łapanie małych kanałów
-ODKRYWAJ_MAX_DUR = 180                    # tryb A: tylko shorty (sekundy)
+ODKRYWAJ_MAX_DUR = 180                    # tylko shorty (sekundy)
+ODKRYWAJ_RESULTS_PER_PHRASE = 50          # maksimum, jakie daje search.list
+# Weryfikacja "czy to naprawdę Short" przez przekierowanie /shorts/ID.
+# Sam czas trwania nie wystarcza: zwykły 2-minutowy film też ma <=180 s.
+ODKRYWAJ_VERIFY_SHORTS = True
+ODKRYWAJ_VERIFY_WORKERS = 8               # równoległe sprawdzenia
 
 # ---------- Parametry dashboardu (moje kanały) ----------
 # Kanały, które podsumowuje strona główna
@@ -1549,222 +1535,10 @@ def api_patch_short(video_id):
         return jsonify({"ok": False, "error": str(e)}), 500
 
 
-# ---------- Endpointy Algrow (płatne odkrywanie) ----------
+# ---------- Wspólne dla odkrywania ----------
 
-def _algrow_call(endpoint, params):
-    """Wywołuje REST API Algrow (GET + query params, Bearer). Zwraca (data, error)."""
-    if not ALGROW_API_KEY:
-        return None, "Skonfiguruj ALGROW_API_KEY w zmiennych środowiskowych"
-    url = ALGROW_API_BASE.rstrip("/") + endpoint
-    last_err = None
-    for attempt in range(ALGROW_RETRIES):
-        try:
-            res = requests.get(
-                url,
-                params=params,
-                headers={"Authorization": f"Bearer {ALGROW_API_KEY}"},
-                timeout=ALGROW_TIMEOUT,
-            )
-            if res.status_code == 401:
-                return None, "Nieprawidłowy klucz ALGROW_API_KEY"
-            if res.status_code == 403:
-                return None, "Ten endpoint wymaga wyższego planu Algrow"
-            if res.status_code == 429:
-                return None, "Limit zapytań Algrow (na godzinę) — spróbuj później"
-            if res.status_code >= 400:
-                return None, f"Algrow HTTP {res.status_code}: {res.text[:200]}"
-            print(f"💳 Algrow: GET {endpoint} OK ({len(res.text)} B)")
-            return res.json(), None
-        except requests.exceptions.Timeout:
-            last_err = f"Algrow nie odpowiedział w {ALGROW_TIMEOUT}s"
-            print(f"⚠️ Algrow timeout (próba {attempt+1}/{ALGROW_RETRIES}): {endpoint}")
-        except Exception as e:
-            return None, f"Błąd połączenia z Algrow: {e}"
-    return None, f"{last_err} — spróbuj ponownie (kolejne zapytania są zwykle szybsze)"
-
-
-def _algrow_video_to_card(item):
-    """Mapuje wynik /api/viral-videos/search na format karty (jak _parse_video_details)."""
-    vid = item.get("video_id") or ""
-    dur_s = int(item.get("duration") or 0)
-    mm, ss = dur_s // 60, dur_s % 60
-    return {
-        "id": vid,
-        "title": item.get("title") or "",
-        "channel": item.get("channel_name") or "",
-        "channel_id": item.get("channel_id") or "",
-        "published": item.get("upload_date") or "",
-        "url": item.get("url") or f"https://www.youtube.com/shorts/{vid}",
-        "thumbnail": item.get("thumbnail_url") or f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
-        "views": int(item.get("view_count") or 0),
-        "likes": 0,
-        "comment_count": 0,
-        "duration": f"{mm}:{str(ss).zfill(2)}" if dur_s else "",
-        "duration_seconds": dur_s,
-        "description": "",
-        "tags": [],
-        "category_id": "",
-        "outlier_score": round(float(item.get("outlier_score") or 0), 1),
-        "channel_subs": int(item.get("subscriber_count") or 0),
-        "views_24h": int(item.get("view_increase_24h") or 0),
-    }
-
-
-@app.route('/api/algrow/videos', methods=['GET', 'POST'])
-def algrow_videos():
-    """GET = tylko cache (bez kredytów). POST = nowe wyszukiwanie (płatne)."""
-    now = time.time()
-
-    if request.method == 'GET':
-        cached = _cache.get("algrow_videos")
-        if cached and now - cached[0] < ALGROW_CACHE_TTL:
-            payload = dict(cached[1])
-            payload["cached"] = True
-            return jsonify(payload)
-        return jsonify({"videos": [], "cached": False, "empty": True,
-                        "configured": bool(ALGROW_API_KEY)})
-
-    body = request.get_json(silent=True) or {}
-    params = {
-        "content_type": "shorts",
-        "sort_by": "outlier_score",
-        "min_outlier_score": float(body.get("min_outlier_score") or ALGROW_MIN_OUTLIER),
-        "max_upload_date": int(body.get("uploaded_within_days") or ALGROW_UPLOADED_DAYS),
-        "min_video_views": int(body.get("min_video_views") or ALGROW_MIN_VIEWS),
-        "per_page": 50,
-    }
-    if body.get("max_subs"):
-        params["max_subs"] = int(body["max_subs"])
-    if body.get("search"):
-        params["q"] = str(body["search"])[:200]
-
-    data, err = _algrow_call(ALGROW_EP_VIRAL_VIDEOS, params)
-    if err:
-        return jsonify({"videos": [], "error": err, "configured": bool(ALGROW_API_KEY)}), 200
-
-    raw_items = data.get("videos") or []
-    videos = [_algrow_video_to_card(i) for i in raw_items]
-    videos = [v for v in videos if v["id"]]
-
-    # Ocena commentary przez istniejący mechanizm Gemini (cache w ai_ratings)
-    ids = [v["id"] for v in videos]
-    try:
-        cached_ratings = db.get_ai_ratings(ids)
-    except Exception as e:
-        print(f"⚠️ DB ai_ratings read (algrow): {e}")
-        cached_ratings = {}
-    uncached = [v for v in videos if v["id"] not in cached_ratings]
-    new_ratings = {}
-    if uncached and GEMINI_API_KEY:
-        new_ratings = _rate_with_gemini(uncached)
-        try:
-            db.save_ai_ratings([{"video_id": vid, **r} for vid, r in new_ratings.items()])
-        except Exception as e:
-            print(f"⚠️ DB ai_ratings write (algrow): {e}")
-    all_ratings = {**cached_ratings, **new_ratings}
-
-    for v in videos:
-        r = all_ratings.get(v["id"])
-        v["ai_is_commentary"] = bool(r["is_commentary"]) if r else None
-        v["ai_confidence"] = r["confidence"] if r else None
-        v["ai_reason"] = r["reason"] if r else None
-
-    # Język + flaga kraju (fallback po języku — zero quota)
-    for v in videos:
-        _, lang = score_commentary(v["title"], v.get("description", ""),
-                                   v.get("duration_seconds", 0), False)
-        v["lang"] = lang
-        v["lang_flag"] = LANG_FLAGS.get(lang, "🌐")
-    _enrich_with_country(videos)
-
-    payload = {
-        "videos": videos,
-        "cached": False,
-        "gemini_new": len(new_ratings),
-        "gemini_cached": len(ids) - len(uncached),
-        "params": params,
-    }
-    _cache["algrow_videos"] = (now, payload)
-    print(f"🔎 Algrow videos: {len(videos)} wyników, Gemini nowych: {len(new_ratings)}")
-    return jsonify(payload)
-
-
-@app.route('/api/algrow/channels', methods=['GET', 'POST'])
-def algrow_channels():
-    """GET = tylko cache. POST = nowe wyszukiwanie kanałów (płatne)."""
-    now = time.time()
-
-    if request.method == 'GET':
-        cached = _cache.get("algrow_channels")
-        if cached and now - cached[0] < ALGROW_CACHE_TTL:
-            payload = dict(cached[1])
-            payload["cached"] = True
-            return jsonify(payload)
-        return jsonify({"channels": [], "cached": False, "empty": True,
-                        "configured": bool(ALGROW_API_KEY)})
-
-    body = request.get_json(silent=True) or {}
-    q = str(body.get("q") or "").strip()[:200]
-    max_subs = int(body.get("max_subs") or ALGROW_CH_MAX_SUBS)
-    max_age = int(body.get("max_age") or ALGROW_CH_MAX_AGE)
-
-    if q:
-        # Similarity/keyword search — q wymagane przez /api/channels/search
-        params = {
-            "q": q,
-            "max_subs": max_subs,
-            "max_age": max_age,
-            "sort": body.get("sort") or "views_24h_desc",
-            "per_page": 50,
-        }
-        if body.get("min_views_24h"):
-            params["min_views_24h"] = int(body["min_views_24h"])
-        if body.get("languages"):
-            params["languages"] = body["languages"]
-        data, err = _algrow_call(ALGROW_EP_SHORTS_CHANNELS, params)
-    else:
-        # Browse bez frazy — leaderboard wzrostów /api/channel-trends
-        params = {
-            "content_type": "shorts",
-            "metric": "views",
-            "max_subs": max_subs,
-            "max_age": max_age,
-            "per_page": 50,
-        }
-        if body.get("languages"):
-            params["languages"] = body["languages"]
-        data, err = _algrow_call(ALGROW_EP_CHANNEL_TRENDS, params)
-
-    if err:
-        return jsonify({"channels": [], "error": err, "configured": bool(ALGROW_API_KEY)}), 200
-
-    raw = data.get("channels") or []
-    channels = []
-    for c in raw:
-        ch_id = c.get("channel_id") or ""
-        channels.append({
-            "channel_id": ch_id,
-            "title": c.get("channel_title") or c.get("title") or "",
-            "url": f"https://www.youtube.com/channel/{ch_id}" if ch_id else "",
-            "thumbnail": c.get("thumbnail_url") or "",
-            "subs": int(c.get("subscriber_count") or 0),
-            "views_24h": int(c.get("view_increase_24h") or 0),
-            "age_days": int(c.get("channel_age_days") or 0),
-            "language": c.get("primary_language") or "",
-            "avg_views": int(c.get("avg_views_per_video") or 0),
-            "total_videos": int(c.get("total_videos") or 0),
-            "description": "",
-        })
-    channels = [c for c in channels if c["channel_id"]]
-
-    payload = {"channels": channels, "cached": False, "params": params}
-    _cache["algrow_channels"] = (now, payload)
-    print(f"🔎 Algrow channels: {len(channels)} wyników")
-    return jsonify(payload)
-
-
-@app.route('/api/algrow/known-channels')
-def algrow_known_channels():
+@app.route('/api/known-channels')
+def known_channels():
     """Zwraca channel_id już śledzone w bazie — do badge 'już śledzę'."""
     try:
         return jsonify({"ids": db.get_all_channels()})
@@ -1841,83 +1615,168 @@ def _is_real_short(video_id):
     return is_short
 
 
-def _odkrywaj_search_yt(phrase, days):
-    """Tryb A: GET /api/search — cały YouTube, filtrowanie do shortów po stronie serwera.
+def _iso_duration_seconds(iso):
+    """'PT1M5S' -> 65. Zwraca 0 gdy nie da się sparsować."""
+    if not iso:
+        return 0
+    try:
+        return int(isodate.parse_duration(iso).total_seconds())
+    except Exception:
+        return 0
 
-    Uwaga: przy published_within_days Algrow ignoruje duration=short (zweryfikowane),
-    więc dodatkowo odsiewamy po duration_seconds ORAZ weryfikujemy przekierowanie
-    /shorts/ID (łapie 1-3 min zwykłe filmy, których sam czas trwania nie odsieje).
+
+def _yt_search(phrase, days, region="", lang="", order="viewCount",
+               key_index_ref=None):
+    """YouTube search.list — szuka shortów po frazie w CAŁYM YouTube.
+
+    To zastępuje dawne odkrywanie przez Algrow. Od 1 czerwca 2026 search.list
+    ma własny worek quota: 1 jednostka za wywołanie, domyślnie 100 wywołań na
+    dobę, niezależnie od głównych 10 000 — więc szukanie nie konkuruje już
+    z trendami ani z pobieraniem kanałów.
+
+    search.list NIE zwraca statystyk ani czasu trwania, tylko snippet.
+    Dlatego ID lecą potem do _batch_get_stats (też osobny worek quota).
+
+    Zwraca (lista_surowych_trafien, zuzyta_quota_search, blad).
     """
-    params = {
-        "q": phrase,
-        "type": "video",
-        "sort_by": "view_count",
-        "published_within_days": days,
-        "duration": "short",
-        "limit": 50,
-    }
-    data, err = _algrow_call(ALGROW_EP_SEARCH, params)
+    if not API_KEYS:
+        return None, 0, "Brak klucza YouTube API"
+    key_index_ref = key_index_ref or [0]
+
+    from datetime import datetime, timezone, timedelta
+    params = [
+        "part=snippet", "type=video",
+        "videoDuration=short",              # <4 min; dokładne cięcie po duration
+        f"maxResults={ODKRYWAJ_RESULTS_PER_PHRASE}",
+        f"order={order}",
+        f"q={requests.utils.quote(phrase)}",
+    ]
+    if days and days > 0:
+        after = (datetime.now(timezone.utc) - timedelta(days=days)
+                 ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        params.append(f"publishedAfter={after}")
+    if region:
+        params.append(f"regionCode={region}")
+    if lang:
+        params.append(f"relevanceLanguage={lang}")
+
+    quota = 0
+    last_err = None
+    for _ in range(len(API_KEYS)):
+        key = API_KEYS[key_index_ref[0] % len(API_KEYS)]
+        try:
+            url = ("https://www.googleapis.com/youtube/v3/search?"
+                   + "&".join(params) + f"&key={key}")
+            res = requests.get(url, timeout=15)
+            payload = res.json()
+            quota += 1
+            if "error" in payload:
+                err = payload["error"]
+                msg = err.get("message", "")
+                reason = ""
+                for d in err.get("errors", []) or []:
+                    reason = d.get("reason", "") or reason
+                if reason in ("quotaExceeded", "dailyLimitExceeded",
+                              "rateLimitExceeded"):
+                    last_err = ("Wyczerpany dzienny limit wyszukiwań "
+                                "(search.list ma osobny limit, domyślnie 100/dobę "
+                                "na projekt). Spróbuj jutro albo poproś Google "
+                                "o zwiększenie.")
+                    key_index_ref[0] += 1
+                    continue
+                last_err = f"search.list: {msg[:160]}"
+                key_index_ref[0] += 1
+                continue
+            return payload.get("items", []), quota, None
+        except Exception as e:
+            last_err = f"search.list: {e}"
+            key_index_ref[0] += 1
+    return None, quota, last_err
+
+
+def _verify_shorts_parallel(video_ids):
+    """Sprawdza równolegle, które ID to prawdziwe Shorty. Zwraca zbiór ID."""
+    if not ODKRYWAJ_VERIFY_SHORTS:
+        return set(video_ids)
+    todo = [v for v in video_ids if v not in _shorts_verify_cache]
+    if todo:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=ODKRYWAJ_VERIFY_WORKERS) as ex:
+            list(ex.map(_is_real_short, todo))
+    return {v for v in video_ids if _shorts_verify_cache.get(v, True)}
+
+
+def _odkrywaj_search(phrase, days, region, lang, order, key_index_ref):
+    """Jedna fraza: search.list -> batchGetStats -> odsiew do shortów.
+
+    Zwraca (lista_kart, {"search": n, "stats": n}, blad).
+    """
+    items, q_search, err = _yt_search(phrase, days, region, lang, order,
+                                      key_index_ref)
     if err:
-        return None, err
-    videos = []
-    for item in data.get("results") or []:
-        if item.get("type") != "video":
+        return None, {"search": q_search, "stats": 0}, err
+    if not items:
+        return [], {"search": q_search, "stats": 0}, None
+
+    by_id = {}
+    for it in items:
+        vid = (it.get("id") or {}).get("videoId")
+        if not vid:
             continue
-        dur_s = int(item.get("duration_seconds") or 0)
-        if dur_s == 0 or dur_s > ODKRYWAJ_MAX_DUR:
-            continue
-        vid = item.get("video_id") or ""
-        if not _is_real_short(vid):
-            continue
-        mm, ss = dur_s // 60, dur_s % 60
-        videos.append({
+        sn = it.get("snippet") or {}
+        thumbs = sn.get("thumbnails") or {}
+        thumb = ((thumbs.get("medium") or thumbs.get("high")
+                  or thumbs.get("default") or {}).get("url")
+                 or f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg")
+        by_id[vid] = {
             "id": vid,
-            "title": item.get("title") or "",
-            "channel": item.get("channel_name") or "",
-            "channel_id": item.get("channel_id") or "",
-            "published": "",
-            "published_text": item.get("published_text") or "",
+            "title": sn.get("title") or "",
+            "channel": sn.get("channelTitle") or "",
+            "channel_id": sn.get("channelId") or "",
+            "published": sn.get("publishedAt") or "",
             "url": f"https://www.youtube.com/shorts/{vid}",
-            "thumbnail": item.get("thumbnail_url") or f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
-            "views": int(item.get("view_count") or 0),
-            "likes": 0,
-            "comment_count": 0,
-            "duration": f"{mm}:{str(ss).zfill(2)}",
-            "duration_seconds": dur_s,
-            "description": (item.get("description_snippet") or "")[:500],
+            "thumbnail": thumb,
+            "description": (sn.get("description") or "")[:500],
             "tags": [],
             "category_id": "",
             "outlier_score": None,
             "channel_subs": 0,
             "phrase": phrase,
-        })
-    return videos, None
+        }
 
+    # Statystyki i dokładny czas trwania — osobny worek quota
+    stats, q_stats, _ = _batch_get_stats(list(by_id), key_index_ref)
 
-def _odkrywaj_search_viral(phrase, days, min_outlier, max_subs):
-    """Tryb B: GET /api/viral-videos/search — virale z outlier_score."""
-    params = {
-        "q": phrase,
-        "content_type": "shorts",
-        "sort_by": "outlier_score",
-        "min_outlier_score": min_outlier,
-        "max_upload_date": days,
-        "max_subs": max_subs,
-        "per_page": 50,
-        "include_youtube": "true",  # rozszerza poza curated bazę Algrow
-    }
-    data, err = _algrow_call(ALGROW_EP_VIRAL_VIDEOS, params)
-    if err:
-        return None, err
-    videos = [_algrow_video_to_card(i) for i in (data.get("videos") or [])]
-    for v in videos:
-        v["phrase"] = phrase
-    return [v for v in videos if v["id"]], None
+    out = []
+    for vid, v in by_id.items():
+        s = stats.get(vid)
+        if not s:
+            continue
+        dur_s = _iso_duration_seconds(s.get("duration") or "")
+        if dur_s == 0 or dur_s > ODKRYWAJ_MAX_DUR:
+            continue
+        mm, ss = dur_s // 60, dur_s % 60
+        v["duration"] = f"{mm}:{str(ss).zfill(2)}"
+        v["duration_seconds"] = dur_s
+        v["views"] = s["views"]
+        v["likes"] = s["likes"]
+        v["comment_count"] = s["comments"]
+        out.append(v)
+
+    # Dopiero teraz weryfikacja Shorta — na krótkiej liście, równolegle
+    real = _verify_shorts_parallel([v["id"] for v in out])
+    out = [v for v in out if v["id"] in real]
+    out.sort(key=lambda v: v["views"], reverse=True)
+    return out, {"search": q_search, "stats": q_stats}, None
 
 
 @app.route('/api/odkrywaj', methods=['GET', 'POST'])
 def odkrywaj_search():
-    """GET = ostatni wynik z cache (zero zapytań Algrow). POST = nowe wyszukiwanie."""
+    """GET = ostatni wynik z cache (zero zapytań). POST = nowe wyszukiwanie.
+
+    Quota: 1 jednostka z worka search.list na frazę + ~1 z worka batchGetStats.
+    Główne 10 000 jednostek nie jest ruszane.
+    """
     now = time.time()
 
     if request.method == 'GET':
@@ -1927,32 +1786,40 @@ def odkrywaj_search():
             payload["cached"] = True
             return jsonify(payload)
         return jsonify({"videos": [], "cached": False, "empty": True,
-                        "configured": bool(ALGROW_API_KEY)})
+                        "configured": bool(API_KEYS)})
 
     body = request.get_json(silent=True) or {}
-    mode = body.get("mode") if body.get("mode") in ("yt", "viral") else "viral"
-    phrases = [str(p).strip()[:200] for p in (body.get("phrases") or []) if str(p).strip()]
+    phrases = [str(p).strip()[:200] for p in (body.get("phrases") or [])
+               if str(p).strip()]
     phrases = phrases[:ODKRYWAJ_MAX_PHRASES]
     if not phrases:
         return jsonify({"videos": [], "error": "Podaj przynajmniej jedną frazę"}), 200
+    if not API_KEYS:
+        return jsonify({"videos": [], "error": "Brak klucza YouTube API",
+                        "configured": False}), 200
 
     days = int(body.get("days") or ODKRYWAJ_DAYS)
-    min_outlier = float(body.get("min_outlier") or ODKRYWAJ_MIN_OUTLIER)
-    max_subs = int(body.get("max_subs") or ODKRYWAJ_MAX_SUBS)
+    region = (body.get("region") or "").upper()[:2]
+    lang = (body.get("lang") or "")[:5]
+    order = body.get("order") if body.get("order") in (
+        "viewCount", "date", "relevance", "rating") else "viewCount"
 
-    # Sekwencyjnie (limit zapytań/h i brak równoległych jobów), z cache per fraza+filtry
-    merged, seen, errors, api_calls = [], set(), [], 0
+    key_idx = [0]
+    merged, seen, errors = [], set(), []
+    q_search = q_stats = 0
+    from_cache = 0
+
     for phrase in phrases:
-        cache_key = f"odkrywaj_{mode}_{phrase}_{days}_{min_outlier}_{max_subs}"
+        cache_key = f"odkrywaj_{phrase}_{days}_{region}_{lang}_{order}"
         cached = _cache.get(cache_key)
         if cached and now - cached[0] < ODKRYWAJ_CACHE_TTL:
             videos = cached[1]
+            from_cache += 1
         else:
-            if mode == "yt":
-                videos, err = _odkrywaj_search_yt(phrase, days)
-            else:
-                videos, err = _odkrywaj_search_viral(phrase, days, min_outlier, max_subs)
-            api_calls += 1
+            videos, quota, err = _odkrywaj_search(phrase, days, region, lang,
+                                                  order, key_idx)
+            q_search += quota["search"]
+            q_stats += quota["stats"]
             if err:
                 errors.append(f"„{phrase}”: {err}")
                 continue
@@ -1963,35 +1830,45 @@ def odkrywaj_search():
                 merged.append(v)
 
     if not merged and errors:
+        # Raportuj zużycie także przy błędzie — nieudane wywołania też kosztują
         return jsonify({"videos": [], "error": " | ".join(errors),
-                        "configured": bool(ALGROW_API_KEY)}), 200
+                        "quota_search": q_search, "quota_stats": q_stats,
+                        "from_cache": from_cache, "configured": True}), 200
 
     # Ocena commentary przez istniejący mechanizm Gemini (cache w ai_ratings)
     n_new, n_cached = _gemini_annotate(merged)
 
     # Język + flaga kraju (fallback po języku)
     for v in merged:
-        _, lang = score_commentary(v["title"], v.get("description", ""),
-                                   v.get("duration_seconds", 0), False)
-        v["lang"] = lang
-        v["lang_flag"] = LANG_FLAGS.get(lang, "🌐")
+        _, det = score_commentary(v["title"], v.get("description", ""),
+                                  v.get("duration_seconds", 0), False)
+        v["lang"] = det
+        v["lang_flag"] = LANG_FLAGS.get(det, "🌐")
     _enrich_with_country(merged)
 
-    merged.sort(key=lambda v: (v.get("outlier_score") or 0, v["views"]), reverse=True)
+    merged.sort(key=lambda v: v.get("views", 0), reverse=True)
+
+    # Znalezione filmy trafiają do trwałej bazy metadanych — zasilają /hashtagi
+    try:
+        db.upsert_video_metadata(merged, "odkrywaj")
+    except Exception as e:
+        print(f"⚠️ upsert_video_metadata (odkrywaj): {e}")
 
     payload = {
         "videos": merged,
         "cached": False,
-        "mode": mode,
         "phrases": phrases,
-        "api_calls": api_calls,
+        "quota_search": q_search,
+        "quota_stats": q_stats,
+        "from_cache": from_cache,
         "gemini_new": n_new,
         "gemini_cached": n_cached,
         "errors": errors,
     }
     _cache["odkrywaj_last"] = (now, payload)
-    print(f"🌐 Odkrywaj [{mode}]: {len(merged)} wyników z {len(phrases)} fraz "
-          f"({api_calls} zapytań Algrow, Gemini nowych: {n_new})")
+    print(f"🌐 Odkrywaj: {len(merged)} shortów z {len(phrases)} fraz "
+          f"({from_cache} z cache, quota search={q_search} stats={q_stats}, "
+          f"Gemini nowych: {n_new})")
     return jsonify(payload)
 
 
