@@ -85,6 +85,26 @@ AI_FROM_COMMENTARY_LIMIT = 50
 # Twardy sufit — nawet gdy frontend poprosi o więcej
 AI_FROM_COMMENTARY_MAX = 100
 
+# ---------- Parametry funkcji "podobne" (embeddingi tytułów) ----------
+# Shorty prawie nie mają tagów, a hashtagi ograniczają się do #shorts — więc
+# podobieństwo liczymy semantycznie z tytułu. Model wykrywamy automatycznie
+# przez ListModels (szukamy takiego, który wspiera embedContent), bo nazwy
+# modeli Google zmienia; EMBED_MODEL_HINTS to tylko kolejność preferencji.
+EMBED_MODEL_HINTS = ["gemini-embedding-001", "text-embedding-005",
+                     "text-embedding-004", "embedding-001"]
+# 128 wymiarów wystarcza dla krótkich tytułów, a o połowę skraca czas
+# zapytania o podobne (zmierzone: 256 wymiarów = ~580 ms przy 20 tys. filmów)
+EMBED_DIM = 128
+# Ile tekstów w jednym wywołaniu batchEmbedContents
+EMBED_BATCH = 50
+# Domyślny rozmiar jednej porcji uzupełniania — swiadomie maly, zeby najpierw
+# zmierzyc faktyczne zuzycie tokenow na probce
+EMBED_BACKFILL_DEFAULT = 40
+EMBED_BACKFILL_MAX = 200
+# Próg podobieństwa: niżej pojawiają się przypadkowe dopasowania
+EMBED_MIN_SIM = 0.55
+EMBED_TIMEOUT = 30
+
 # Lekkie anty-wzorce dla preselekcji przed Gemini (tylko oczywiste przypadki)
 _AI_HARD_REJECT = [
     "official trailer", "official clip", "clip from", "official video",
@@ -1533,6 +1553,222 @@ def api_patch_short(video_id):
         return jsonify({"ok": ok})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
+
+
+# ---------- Funkcja "podobne" (embeddingi tytułów) ----------
+
+_embed_model_resolved = None   # None = jeszcze nie sprawdzone, False = brak
+
+
+def _resolve_embed_model():
+    """Wykrywa dostępny model osadzania przez ListModels.
+
+    Nazwy modeli Google zmienia (przeszliśmy to już przy gemini-flash-lite),
+    więc zamiast zgadywać pytamy API, które modele wspierają embedContent,
+    i wybieramy pierwszy z listy preferencji. Wynik pamiętamy w procesie.
+    """
+    global _embed_model_resolved
+    if _embed_model_resolved is not None:
+        return _embed_model_resolved
+    if not GEMINI_API_KEY:
+        _embed_model_resolved = False
+        return False
+    try:
+        url = ("https://generativelanguage.googleapis.com/v1beta/models"
+               f"?key={GEMINI_API_KEY}&pageSize=200")
+        res = requests.get(url, timeout=EMBED_TIMEOUT).json()
+        available = []
+        for m in res.get("models", []):
+            methods = m.get("supportedGenerationMethods") or []
+            if "embedContent" in methods or "batchEmbedContents" in methods:
+                available.append(m["name"].replace("models/", ""))
+        if not available:
+            print("⚠️ Żaden model Gemini nie wspiera embedContent")
+            _embed_model_resolved = False
+            return False
+        for hint in EMBED_MODEL_HINTS:
+            for name in available:
+                if name.startswith(hint):
+                    _embed_model_resolved = name
+                    print(f"✅ Model osadzania: {name}")
+                    return name
+        _embed_model_resolved = available[0]
+        print(f"✅ Model osadzania (pierwszy dostępny): {available[0]}")
+        return available[0]
+    except Exception as e:
+        print(f"⚠️ ListModels (embedding): {e}")
+        _embed_model_resolved = False
+        return False
+
+
+def _normalize(vec):
+    """Normalizuje wektor do długości 1, żeby iloczyn skalarny był cosinusem."""
+    s = sum(x * x for x in vec) ** 0.5
+    if s == 0:
+        return None
+    return [x / s for x in vec]
+
+
+def _embed_texts(texts, model):
+    """Osadza listę tekstów przez batchEmbedContents.
+
+    Zwraca (lista znormalizowanych wektorów w tej samej kolejności, błąd).
+    Element jest None, gdy danego tekstu nie udało się osadzić.
+    """
+    if not texts:
+        return [], None
+    url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+           f"{model}:batchEmbedContents?key={GEMINI_API_KEY}")
+    payload = {
+        "requests": [{
+            "model": f"models/{model}",
+            "content": {"parts": [{"text": t[:400]}]},
+            "taskType": "SEMANTIC_SIMILARITY",
+            "outputDimensionality": EMBED_DIM,
+        } for t in texts]
+    }
+    try:
+        res = requests.post(url, json=payload, timeout=EMBED_TIMEOUT)
+        data = res.json()
+        if "embeddings" not in data:
+            msg = (data.get("error", {}) or {}).get("message", res.status_code)
+            return None, f"batchEmbedContents: {str(msg)[:200]}"
+        out = []
+        for emb in data["embeddings"]:
+            vals = emb.get("values") or []
+            out.append(_normalize(vals) if vals else None)
+        return out, None
+    except Exception as e:
+        return None, f"batchEmbedContents: {e}"
+
+
+@app.route('/api/embeddings/status')
+def embeddings_status():
+    """Ile filmów ma już wektor — do pokazania postępu w UI."""
+    try:
+        total = db.count_video_metadata()
+        done = db.count_video_embeddings()
+    except Exception as e:
+        return jsonify({"error": str(e)}), 200
+    return jsonify({
+        "total_videos": total,
+        "embedded": done,
+        "remaining": max(total - done, 0),
+        "model": _embed_model_resolved or None,
+        "configured": bool(GEMINI_API_KEY),
+    })
+
+
+@app.route('/api/embeddings/backfill', methods=['POST'])
+def embeddings_backfill():
+    """Osadza porcję filmów, które jeszcze nie mają wektora. Zero quota YouTube."""
+    body = request.get_json(silent=True) or {}
+    limit = min(int(body.get("limit") or EMBED_BACKFILL_DEFAULT),
+                EMBED_BACKFILL_MAX)
+    if not GEMINI_API_KEY:
+        return jsonify({"ok": False, "error": "Brak GEMINI_API_KEY"}), 200
+
+    model = _resolve_embed_model()
+    if not model:
+        return jsonify({"ok": False,
+                        "error": "Twój klucz Gemini nie ma dostępu do żadnego "
+                                 "modelu osadzania (sprawdź limity w AI Studio)"}), 200
+
+    try:
+        todo = db.get_videos_needing_embedding(limit)
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"Baza: {e}"}), 200
+    if not todo:
+        return jsonify({"ok": True, "embedded": 0, "model": model,
+                        "message": "Wszystkie filmy w bazie mają już wektor."})
+
+    saved, errors, chars = 0, [], 0
+    for batch in _chunk(todo, EMBED_BATCH):
+        titles = [r["title"] for r in batch]
+        chars += sum(len(t) for t in titles)
+        vecs, err = _embed_texts(titles, model)
+        if err:
+            errors.append(err)
+            break
+        rows = [{"video_id": r["video_id"], "vec": v}
+                for r, v in zip(batch, vecs) if v]
+        try:
+            db.save_video_embeddings(rows, model)
+            saved += len(rows)
+        except Exception as e:
+            errors.append(f"Zapis: {e}")
+            break
+
+    try:
+        done, total = db.count_video_embeddings(), db.count_video_metadata()
+    except Exception:
+        done = total = None
+
+    print(f"🔗 Embeddingi: osadzono {saved} tytułów ({chars} znaków) "
+          f"modelem {model}" + (f", błędy: {errors}" if errors else ""))
+    return jsonify({
+        "ok": not errors or saved > 0,
+        "embedded": saved,
+        "chars": chars,
+        "model": model,
+        "dim": EMBED_DIM,
+        "total_embedded": done,
+        "total_videos": total,
+        "remaining": (max(total - done, 0) if done is not None else None),
+        "errors": errors,
+    })
+
+
+@app.route('/api/similar')
+def get_similar():
+    """Filmy najbliższe semantycznie wskazanemu. Zero quota, zero kosztu AI."""
+    video_id = (request.args.get("video_id") or "").strip()
+    if not video_id:
+        return jsonify({"videos": [], "error": "Brak video_id"}), 200
+    limit = min(int(request.args.get("limit") or 24), 60)
+    # exclude_channel=1 => szukaj CUDZYCH podobnych treści, nie reszty kanału
+    same_channel = False if request.args.get("exclude_channel") == "1" else None
+    # Próg da się podać z UI — pozwala skalibrować go na żywym modelu bez deployu
+    try:
+        min_sim = float(request.args.get("min_sim", EMBED_MIN_SIM))
+    except ValueError:
+        min_sim = EMBED_MIN_SIM
+    min_sim = max(0.0, min(min_sim, 1.0))
+
+    # Rozróżnij "film nie ma jeszcze wektora" od "brak dopasowań powyżej progu"
+    try:
+        has_vec = db.has_embedding(video_id)
+    except Exception as e:
+        return jsonify({"videos": [], "error": f"Baza: {e}"}), 200
+    if not has_vec:
+        return jsonify({"videos": [], "source_embedded": False,
+                        "source_id": video_id, "min_sim": min_sim})
+
+    try:
+        rows = db.find_similar_videos(video_id, limit=limit,
+                                      min_sim=min_sim,
+                                      same_channel=same_channel)
+    except Exception as e:
+        return jsonify({"videos": [], "error": f"Baza: {e}"}), 200
+
+    out = []
+    for r in rows:
+        out.append({
+            "id": r["video_id"],
+            "title": r.get("title") or "",
+            "channel": r.get("channel") or "",
+            "channel_id": r.get("channel_id") or "",
+            "thumbnail": (r.get("thumbnail")
+                          or f"https://i.ytimg.com/vi/{r['video_id']}/mqdefault.jpg"),
+            "url": f"https://www.youtube.com/shorts/{r['video_id']}",
+            "duration": r.get("duration") or "",
+            "published": r.get("published") or "",
+            "views": int(r.get("views") or 0),
+            "likes": int(r.get("likes") or 0),
+            "similarity": r["similarity"],
+        })
+    return jsonify({"videos": out, "source_id": video_id,
+                    "source_embedded": True, "min_sim": min_sim})
 
 
 # ---------- Wspólne dla odkrywania ----------

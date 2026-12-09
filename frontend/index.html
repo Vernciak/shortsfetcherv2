@@ -322,6 +322,16 @@
       </div>
       <button id="ht-refresh" style="background:var(--accent);color:#fff;border:none;border-radius:8px;padding:7px 16px;font-size:13px;font-weight:600;font-family:inherit;cursor:pointer">🔄 Odśwież</button>
       <button id="ht-copy" style="background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 16px;font-size:13px;font-weight:600;font-family:inherit;cursor:pointer">📋 Kopiuj</button>
+      <div class="group">
+        <label for="ht-embed-n">Wektory:</label>
+        <select id="ht-embed-n" title="Ile tytułów osadzić w tej porcji">
+          <option value="40" selected>40</option>
+          <option value="100">100</option>
+          <option value="200">200</option>
+        </select>
+        <button id="ht-embed" class="ag-btn" title="Liczy wektory semantyczne tytułów — zasila przycisk 🔗 Podobne. Zero quota YouTube.">🔗 Osadź tytuły</button>
+      </div>
+      <span class="dash-card-hint" id="ht-embed-info"></span>
       <span class="count" id="ht-count"></span>
     </div>
 
@@ -540,6 +550,90 @@
       }
     }
 
+    // ---------- Podobne semantycznie (embeddingi tytulow) ----------
+    // Dziala w kazdym widoku: panel wsuwa sie pod naglowkiem strony.
+    const simBtnHTML = v =>
+      `<button class="btn-sim" data-vid="${v.id}" title="Pokaż semantycznie podobne shorty">🔗</button>`;
+
+    function ensureSimPanel() {
+      let p = document.getElementById('sim-panel');
+      if (p) return p;
+      p = document.createElement('div');
+      p.id = 'sim-panel';
+      p.style.display = 'none';
+      p.innerHTML = `
+        <div class="sim-head">
+          <span id="sim-title"></span>
+          <span class="sim-controls">
+            <label title="Niżej = więcej, ale luźniejszych dopasowań">próg
+              <input type="number" id="sim-thresh" value="0.55" min="0" max="1" step="0.05">
+            </label>
+            <label title="Pomiń pozostałe shorty tego samego twórcy">
+              <input type="checkbox" id="sim-other"> tylko inne kanały
+            </label>
+            <button id="sim-close">✕ Zamknij</button>
+          </span>
+        </div>
+        <div id="sim-videos"></div>`;
+      document.querySelector('header').insertAdjacentElement('afterend', p);
+      p.querySelector('#sim-close').addEventListener('click', () => {
+        p.style.display = 'none';
+      });
+      const reload = () => { if (p.dataset.vid) loadSimilar(p.dataset.vid, p.dataset.label || ''); };
+      p.querySelector('#sim-thresh').addEventListener('change', reload);
+      p.querySelector('#sim-other').addEventListener('change', reload);
+      return p;
+    }
+
+    function loadSimilar(videoId, label) {
+      const p = ensureSimPanel();
+      p.dataset.vid = videoId;
+      p.dataset.label = label || '';
+      p.style.display = 'block';
+      const thresh = p.querySelector('#sim-thresh').value || 0.55;
+      const other = p.querySelector('#sim-other').checked ? '&exclude_channel=1' : '';
+      document.getElementById('sim-title').innerHTML =
+        '🔗 Podobne do: <b>' + (label || videoId).slice(0, 70) + '</b>';
+      document.getElementById('sim-videos').innerHTML =
+        '<div class="state"><div class="spinner"></div>Szukam podobnych…</div>';
+      p.scrollIntoView({behavior: 'smooth', block: 'start'});
+      fetch(`/api/similar?video_id=${encodeURIComponent(videoId)}&min_sim=${thresh}${other}`)
+        .then(r => r.json())
+        .then(d => {
+          const box = document.getElementById('sim-videos');
+          if (d.error) { box.innerHTML = `<div class="state">❌ ${d.error}</div>`; return; }
+          const vids = d.videos || [];
+          if (!vids.length) {
+            box.innerHTML = d.source_embedded === false
+              ? '<div class="state">Ten short nie ma jeszcze wektora semantycznego.'
+                + ' Osadź tytuły przyciskiem <b>🔗 Osadź tytuły</b> w'
+                + ' <a href="/hashtagi">#️⃣ Hashtagi</a> — kolejność idzie od'
+                + ' najpopularniejszych.</div>'
+              : `<div class="state">Brak dopasowań powyżej progu ${d.min_sim}.`
+                + ' Obniż próg w panelu powyżej.</div>';
+            return;
+          }
+          box.innerHTML = '';
+          vids.forEach((v, i) => {
+            const div = document.createElement('div');
+            div.className = 'video';
+            div.style.animationDelay = Math.min(i * 25, 300) + 'ms';
+            div.innerHTML = cardHTML(v, `${(v.similarity * 100).toFixed(0)}% podobne`);
+            div.querySelector('.btn-save')?.addEventListener('click', e => {
+              e.preventDefault(); toggleSave(v, e.currentTarget);
+            });
+            div.querySelector('.btn-sim')?.addEventListener('click', e => {
+              e.preventDefault(); loadSimilar(v.id, v.title);
+            });
+            box.appendChild(div);
+          });
+        })
+        .catch(e => {
+          document.getElementById('sim-videos').innerHTML =
+            `<div class="state">❌ ${e}</div>`;
+        });
+    }
+
     function cardHTML(v, badge) {
       const viral = (Number(v.views)||0) >= 100000;
       const date = v.published ? new Date(v.published).toLocaleDateString('pl-PL') : '';
@@ -566,7 +660,7 @@
         <div class="body">
           <div class="card-title-row">
             <a class="title-link" href="${v.url}" target="_blank" rel="noopener"><h3>${v.title}</h3></a>
-            ${saveBtn}
+            ${simBtnHTML(v)}${saveBtn}
           </div>
           <div class="channel">${v.channel || 'Nieznany kanał'} ${mineBadge} ${countryBadge} ${langBadge}</div>
           <div class="stats">
@@ -596,6 +690,10 @@
         div.querySelector('.btn-save')?.addEventListener('click', e => {
           e.preventDefault();
           toggleSave(v, e.currentTarget);
+        });
+        div.querySelector('.btn-sim')?.addEventListener('click', e => {
+          e.preventDefault();
+          loadSimilar(v.id, v.title);
         });
         container.appendChild(div);
       });
@@ -1132,6 +1230,10 @@
             e.preventDefault();
             toggleSave(v, e.currentTarget);
           });
+          div.querySelector('.btn-sim')?.addEventListener('click', e => {
+            e.preventDefault();
+            loadSimilar(v.id, v.title);
+          });
           container.appendChild(div);
         });
       }
@@ -1405,6 +1507,10 @@
                   e.preventDefault();
                   toggleSave(v, e.currentTarget);
                 });
+                div.querySelector('.btn-sim')?.addEventListener('click', e => {
+                  e.preventDefault();
+                  loadSimilar(v.id, v.title);
+                });
                 detailVids.appendChild(div);
               });
             });
@@ -1456,6 +1562,57 @@
       refreshBtn.addEventListener('click', () => {
         _cache_bust_hashtagi = Date.now();
         loadHashtagi();
+      });
+
+      // --- Wektory semantyczne: zasilaja przycisk 🔗 Podobne na kartach ---
+      const embedBtn = document.getElementById('ht-embed');
+      const embedInfo = document.getElementById('ht-embed-info');
+
+      function showEmbedStatus(d) {
+        if (!d || d.error) { embedInfo.textContent = ''; return; }
+        if (d.configured === false) {
+          embedInfo.textContent = '⚙️ brak GEMINI_API_KEY'; return;
+        }
+        const done = d.total_embedded ?? d.embedded ?? 0;
+        const total = d.total_videos ?? 0;
+        const left = d.remaining ?? Math.max(total - done, 0);
+        const pct = total ? Math.round(done / total * 100) : 0;
+        embedInfo.innerHTML = `wektory: <b>${done}</b> z ${total} (${pct}%)`
+          + (left ? ` • zostało ${left}` : ' • gotowe')
+          + (d.model ? ` • model ${d.model}` : '');
+      }
+
+      fetch('/api/embeddings/status').then(r => r.json())
+        .then(showEmbedStatus).catch(() => {});
+
+      embedBtn.addEventListener('click', async () => {
+        const n = Number(document.getElementById('ht-embed-n').value) || 40;
+        embedBtn.disabled = true;
+        const old = embedBtn.textContent;
+        embedBtn.textContent = '⏳ Osadzam…';
+        try {
+          const r = await fetch('/api/embeddings/backfill', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({limit: n}),
+          });
+          const d = await r.json();
+          if (!d.ok) { embedInfo.textContent = '❌ ' + (d.error || 'błąd'); return; }
+          showEmbedStatus(d);
+          if (d.embedded) {
+            embedInfo.innerHTML += ` • dodano ${d.embedded} (${d.chars} znaków)`;
+          } else if (d.message) {
+            embedInfo.innerHTML += ' • ' + d.message;
+          }
+          if (d.errors && d.errors.length) {
+            embedInfo.innerHTML += '<br>⚠️ ' + d.errors.join(' · ');
+          }
+        } catch (e) {
+          embedInfo.textContent = '❌ ' + e;
+        } finally {
+          embedBtn.disabled = false;
+          embedBtn.textContent = old;
+        }
       });
 
       const copyBtn = document.getElementById('ht-copy');
@@ -1659,6 +1816,10 @@
           div.querySelector('.btn-save')?.addEventListener('click', e => {
             e.preventDefault();
             toggleSave(v, e.currentTarget);
+          });
+          div.querySelector('.btn-sim')?.addEventListener('click', e => {
+            e.preventDefault();
+            loadSimilar(v.id, v.title);
           });
           container.appendChild(div);
         });
@@ -1964,6 +2125,10 @@
           div.querySelector('.btn-save')?.addEventListener('click', e => {
             e.preventDefault();
             toggleSave(v, e.currentTarget);
+          });
+          div.querySelector('.btn-sim')?.addEventListener('click', e => {
+            e.preventDefault();
+            loadSimilar(v.id, v.title);
           });
           container.appendChild(div);
         });

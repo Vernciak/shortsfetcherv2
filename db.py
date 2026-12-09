@@ -114,6 +114,19 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_vidsnap_vid_time
             ON video_snapshots (video_id, taken_at DESC);
         """)
+        # Wektory semantyczne tytułów — podstawa funkcji "podobne".
+        # Shorty prawie nie mają tagów, więc tytuł jest jedynym pewnym sygnałem
+        # treści. Wektor liczymy raz na film i trzymamy na stałe, jak ai_ratings.
+        # Przechowujemy ZNORMALIZOWANE wektory, więc iloczyn skalarny = cosinus.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS video_embeddings (
+                video_id   TEXT PRIMARY KEY,
+                vec        REAL[] NOT NULL,
+                dim        INT NOT NULL,
+                model      TEXT,
+                created_at TIMESTAMPTZ DEFAULT now()
+            );
+        """)
         conn.commit()
 
 
@@ -342,6 +355,105 @@ def get_saved_ids():
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("SELECT video_id FROM saved_shorts")
         return [row[0] for row in cur.fetchall()]
+
+
+# ---------- Wektory semantyczne (funkcja "podobne") ----------
+
+def save_video_embeddings(rows, model):
+    """Upsertuje listę {video_id, vec} — vec musi być już znormalizowany."""
+    if not rows:
+        return
+    with get_conn() as conn, conn.cursor() as cur:
+        psycopg2.extras.execute_values(
+            cur,
+            """INSERT INTO video_embeddings (video_id, vec, dim, model)
+               VALUES %s
+               ON CONFLICT (video_id) DO UPDATE SET
+                 vec = EXCLUDED.vec, dim = EXCLUDED.dim,
+                 model = EXCLUDED.model, created_at = now()""",
+            [(r["video_id"], r["vec"], len(r["vec"]), model) for r in rows]
+        )
+        conn.commit()
+
+
+def count_video_embeddings():
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM video_embeddings")
+        return int(cur.fetchone()[0])
+
+
+def get_videos_needing_embedding(limit=50, min_title_len=12):
+    """Filmy z video_metadata, które jeszcze nie mają wektora.
+
+    Bierzemy najpierw najpopularniejsze — przy ograniczonym budżecie lepiej
+    osadzić to, co faktycznie oglądane. Pomijamy puste i bardzo krótkie
+    tytuły, bo z nich nie da się wyciągnąć sensownego wektora.
+    """
+    with get_conn() as conn, conn.cursor(
+        cursor_factory=psycopg2.extras.RealDictCursor
+    ) as cur:
+        cur.execute(
+            """SELECT m.video_id, m.title
+               FROM video_metadata m
+               LEFT JOIN video_embeddings e ON e.video_id = m.video_id
+               WHERE e.video_id IS NULL
+                 AND m.title IS NOT NULL
+                 AND length(m.title) >= %s
+               ORDER BY m.views DESC
+               LIMIT %s""",
+            (int(min_title_len), int(limit))
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+
+def has_embedding(video_id):
+    """True jeśli film ma już policzony wektor."""
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM video_embeddings WHERE video_id = %s", (video_id,))
+        return cur.fetchone() is not None
+
+
+def find_similar_videos(video_id, limit=24, min_sim=0.55, same_channel=None):
+    """Najbliższe semantycznie filmy. Cosinus liczy Postgres, nie aplikacja.
+
+    Wektory są znormalizowane, więc sum(x*y) to wprost podobieństwo cosinusowe.
+    Liczenie w bazie zamiast w Pythonie trzyma zużycie pamięci na zerze —
+    wczytywanie wektorów do procesu wysadziłoby workera jak kiedyś metadane.
+
+    same_channel: None = bez znaczenia, False = wyklucz ten sam kanał
+    (do szukania CUDZYCH podobnych treści).
+    """
+    with get_conn() as conn, conn.cursor(
+        cursor_factory=psycopg2.extras.RealDictCursor
+    ) as cur:
+        extra = ""
+        if same_channel is False:
+            extra = ("AND COALESCE(m.channel_id,'') <> "
+                     "COALESCE((SELECT channel_id FROM video_metadata "
+                     "WHERE video_id = %(vid)s), '') ")
+        cur.execute(
+            f"""WITH q AS (SELECT vec AS qv FROM video_embeddings
+                           WHERE video_id = %(vid)s)
+                SELECT m.video_id, m.title, m.channel, m.channel_id,
+                       m.thumbnail, m.duration, m.published, m.views, m.likes,
+                       (SELECT sum(x*y) FROM unnest(e.vec, q.qv) AS u(x,y)) AS sim
+                FROM video_embeddings e
+                JOIN video_metadata m ON m.video_id = e.video_id
+                CROSS JOIN q
+                WHERE e.video_id <> %(vid)s {extra}
+                ORDER BY sim DESC NULLS LAST
+                LIMIT %(lim)s""",
+            {"vid": video_id, "lim": int(limit)}
+        )
+        out = []
+        for r in cur.fetchall():
+            d = dict(r)
+            sim = float(d.pop("sim") or 0)
+            if sim < min_sim:
+                continue
+            d["similarity"] = round(sim, 4)
+            out.append(d)
+        return out
 
 
 # ---------- Snapshoty dashboardu ----------
