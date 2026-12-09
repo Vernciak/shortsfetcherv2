@@ -104,12 +104,35 @@ _GEMINI_SYSTEM_PROMPT = (
 )
 
 _cache = {}
+# Cztery endpointy budują klucze cache dynamicznie (hashtagi po kombinacji
+# filtrów, trendy po kraju i kategorii, odkrywaj po frazie), a nic nigdy nie
+# usuwało przedawnionych wpisów — więc słownik rósł bez końca.
+CACHE_HARD_TTL = 21600   # najdłuższy TTL w aplikacji (6 h) — starsze wyrzucamy
+CACHE_MAX_ENTRIES = 40   # po przekroczeniu usuwamy najstarsze wpisy
+
+
+def _cache_housekeeping():
+    """Usuwa przedawnione wpisy i ogranicza rozmiar cache'u."""
+    now = time.time()
+    for k in [k for k, v in _cache.items() if now - v[0] > CACHE_HARD_TTL]:
+        _cache.pop(k, None)
+    if len(_cache) > CACHE_MAX_ENTRIES:
+        oldest = sorted(_cache.items(), key=lambda kv: kv[1][0])
+        for k, _ in oldest[:len(_cache) - CACHE_MAX_ENTRIES]:
+            _cache.pop(k, None)
+
 
 # Prawidłowe kategorie (zamiast plików JSON)
 CATEGORIES = ["main", "nauka", "zwierzeta", "fun",
               "k1", "k2", "k3", "k4", "k5", "k6"]
 
 app = Flask(__name__)
+
+
+@app.before_request
+def _before_request_cache_gc():
+    """Sprzątanie cache'u przed każdym requestem — skan ≤40 wpisów, więc tanie."""
+    _cache_housekeeping()
 
 # Inicjalizacja bazy przy starcie (nie wywala apki gdy brak DATABASE_URL lokalnie)
 try:
@@ -945,9 +968,10 @@ def _commentary_candidates(days):
     if cached and now - cached[0] < COMMENTARY_CACHE_TTL:
         return [v for v in (cached[1].get("videos") or []) if _fresh_enough(v)], "cache /commentary"
 
-    # Fallback: trwała baza metadanych — przetrwa restart i kumuluje się w czasie
+    # Fallback: trwała baza metadanych — przetrwa restart i kumuluje się w czasie.
+    # Strumieniujemy, bo pełny odczyt tabeli zjadał setki MB i wywalał workera.
     try:
-        rows = db.get_all_video_metadata()
+        rows = db.iter_video_metadata()
     except Exception as e:
         print(f"⚠️ video_metadata read (from-commentary): {e}")
         return [], "brak"
@@ -1457,6 +1481,9 @@ HASHTAGI_GENERYCZNE = frozenset({
 })
 # TTL cache wyników hashtagów (1h — analiza jest szybka, nie zużywa quota)
 HASHTAGI_CACHE_TTL = 3600
+# Maksymalna liczba tagów w odpowiedzi. Chmura rysuje 80, tabela 300, więc
+# wyżej nie ma co zwracać — a każdy nadmiarowy tag puchł w cache'u.
+HASHTAGI_MAX_TAGS = 1000
 # Regex do wyciągania hashtagów z tekstu (obsługuje unicode: ą,ę,ü,ñ, cyrylicę)
 _HASHTAG_RE = re.compile(r'#(\w+)', re.UNICODE)
 
@@ -1807,6 +1834,9 @@ def _is_real_short(video_id):
         is_short = res.status_code == 200
     except Exception:
         is_short = True  # przy błędzie nie wycinaj — lepiej pokazać za dużo niż zgubić
+    # Ten słownik rósł bez ograniczeń przy każdym wyszukiwaniu w /odkrywaj
+    if len(_shorts_verify_cache) > 20000:
+        _shorts_verify_cache.clear()
     _shorts_verify_cache[video_id] = is_short
     return is_short
 
@@ -2290,7 +2320,9 @@ def get_hashtagi():
     source_filter = request.args.get("source", "")   # "hashtag" / "tag" / ""
     pula_filter = request.args.get("pula", "")        # "commentary" / "ai" / "hity" / ""
 
-    cache_key = f"hashtagi_{sort_by}_{min_count}_{source_filter}_{pula_filter}"
+    # sort_by nie wchodzi do klucza — serwer zwraca jedną kolejność, a frontend
+    # sortuje u siebie. To tnie liczbę wariantów w cache'u czterokrotnie.
+    cache_key = f"hashtagi_{min_count}_{source_filter}_{pula_filter}"
     now = time.time()
     cached = _cache.get(cache_key)
     if cached and now - cached[0] < HASHTAGI_CACHE_TTL:
@@ -2298,13 +2330,15 @@ def get_hashtagi():
         payload["cached"] = True
         return jsonify(payload)
 
+    # Strumieniowanie: agregujemy wiersz po wierszu, nigdy nie trzymając
+    # całej tabeli w pamięci (pełny odczyt to było ~255 MB przy 50 tys. filmów).
     try:
-        rows = db.get_all_video_metadata()
+        rows = db.iter_video_metadata()
     except Exception as e:
         return jsonify({"tags": [], "error": str(e), "cached": False}), 500
 
     if pula_filter:
-        rows = [r for r in rows if r.get("source") == pula_filter]
+        rows = (r for r in rows if r.get("source") == pula_filter)
 
     from collections import defaultdict
 
@@ -2321,7 +2355,9 @@ def get_hashtagi():
             }
         return term_data[lower]
 
+    n_rows = 0
     for row in rows:
+        n_rows += 1
         vid_id = row["video_id"]
         views = int(row.get("views") or 0)
         channel_id = row.get("channel_id") or ""
@@ -2392,11 +2428,20 @@ def get_hashtagi():
             "is_generic": lower in HASHTAGI_GENERYCZNE,
         })
 
-    results.sort(key=lambda r: r[sort_by], reverse=True)
+    # Frontend i tak sortuje po swojemu (nagłówki tabeli, metryka chmury),
+    # więc serwer sortuje raz po viral_score i nie trzyma wariantu per sort.
+    results.sort(key=lambda r: r["viral_score"], reverse=True)
+
+    # Chmura pokazuje 80 tagów, tabela 300 — zwracanie wszystkich 8 tys.
+    # tylko puchło w cache'u (40 wpisów × 8 tys. tagów = ~160 MB RSS).
+    total_tags = len(results)
+    results = results[:HASHTAGI_MAX_TAGS]
 
     payload = {
         "tags": results,
-        "total_videos": len(rows),
+        "total_videos": n_rows,
+        "total_tags": total_tags,
+        "truncated": total_tags > len(results),
         "cached": False,
         "generyczne": sorted(HASHTAGI_GENERYCZNE),
     }
@@ -2412,7 +2457,7 @@ def get_hashtagi_videos():
         return jsonify({"videos": [], "total": 0})
 
     try:
-        rows = db.get_all_video_metadata()
+        rows = db.iter_video_metadata()
     except Exception as e:
         return jsonify({"videos": [], "error": str(e)}), 500
 

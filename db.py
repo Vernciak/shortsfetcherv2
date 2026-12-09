@@ -623,13 +623,35 @@ def get_video_metadata_by_ids(video_ids):
         return {r["video_id"]: dict(r) for r in cur.fetchall()}
 
 
-def get_all_video_metadata():
-    """Zwraca wszystkie wiersze z video_metadata posortowane malejąco po wyświetleniach."""
-    with get_conn() as conn, conn.cursor(
-        cursor_factory=psycopg2.extras.RealDictCursor
-    ) as cur:
-        cur.execute("SELECT * FROM video_metadata ORDER BY views DESC")
-        return [dict(r) for r in cur.fetchall()]
+_VM_COLS = ("video_id, title, description, channel, channel_id, thumbnail, "
+            "tags, views, likes, duration, published, source")
+
+
+def iter_video_metadata(batch_size=500):
+    """Strumieniuje wiersze video_metadata kursorem serwerowym.
+
+    Wczytanie całej tabeli do pamięci kosztowało ~255 MB przy 50 tys. wierszy
+    (opisy po ~1 kB każdy) i wywalało workera na Renderze. Kursor serwerowy
+    trzyma w pamięci tylko jedną paczkę, więc zużycie nie rośnie z rozmiarem
+    tabeli. Używaj tego wszędzie, gdzie wystarczy przejść po wierszach raz.
+    """
+    conn = get_conn()
+    try:
+        with conn.cursor(name="vm_stream",
+                         cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.itersize = batch_size
+            cur.execute(f"SELECT {_VM_COLS} FROM video_metadata")
+            for row in cur:
+                yield dict(row)
+    finally:
+        conn.close()
+
+
+def count_video_metadata():
+    """Liczba wierszy — bez ściągania ich do pamięci."""
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM video_metadata")
+        return int(cur.fetchone()[0])
 
 
 def patch_short(video_id, status=None, note=None):

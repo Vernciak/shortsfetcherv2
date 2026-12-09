@@ -1466,17 +1466,20 @@
         cloudBox.innerHTML = '<div class="state"><div class="spinner"></div>Analizuję hashtagi…</div>';
         tbody.innerHTML = '';
         refreshBtn.disabled = true;
-        const sort = sortSel.value;
         const pula = pulaSel.value;
         const mc = minCountInp.value || 1;
-        fetch(`/api/hashtagi?sort=${sort}&min_count=${mc}&pula=${pula}`)
+        fetch(`/api/hashtagi?min_count=${mc}&pula=${pula}`)
           .then(r => r.json())
           .then(data => {
             allTags = data.tags || [];
+            tableSortCol = sortSel.value;
             document.getElementById('ht-count').textContent = allTags.length + ' tagów';
             if (data.total_videos !== undefined) {
               const q = document.getElementById('quota');
-              q.innerHTML = `Baza: ${data.total_videos} shortów` +
+              const trunc = data.truncated
+                ? ` • pokazuję ${data.tags.length} z ${data.total_tags} tagów`
+                : '';
+              q.innerHTML = `Baza: ${data.total_videos} shortów${trunc}` +
                 (data.cached ? ' <span class="cached">• z cache</span>' : '');
               q.style.display = 'block';
             }
@@ -1486,7 +1489,13 @@
           .finally(() => { refreshBtn.disabled = false; });
       }
 
-      sortSel.addEventListener('change', loadHashtagi);
+      // Sortowanie jest czysto klienckie — serwer zwraca jedną kolejność,
+      // więc zmiana sortowania nie wymaga (ani nie powoduje) zapytania.
+      sortSel.addEventListener('change', () => {
+        tableSortCol = sortSel.value;
+        tableSortAsc = false;
+        renderAll();
+      });
       pulaSel.addEventListener('change', loadHashtagi);
       minCountInp.addEventListener('change', renderAll);
       hideGenChk.addEventListener('change', renderAll);
